@@ -8,6 +8,12 @@
                                 add any GGUF: an https link, a Hugging Face path
                                 (owner/repo/file.gguf) or a local /path/file.gguf
   sudo anyjetson model remove NAME [--delete-files]
+  sudo anyjetson pool status    pool workers that have joined, and the pooled model if one is up
+  sudo anyjetson pool up --model NAME|/path.gguf [--ctx N] [--name N] [--mmproj /path] [--lazy-load]
+                                [--tensor-split 3,3,2] [--port 8091]
+                                run one model across this head and every pool worker
+  sudo anyjetson pool down      stop the pooled model and free the memory
+       anyjetson job ...        split one project across the farm (see: anyjetson job --help)
 
 Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
 """
@@ -79,8 +85,9 @@ def status():
     except OSError as e:
         sys.exit("The gateway is not answering (%s). Try: journalctl -u anyjetson-gateway -n 40" % e)
     nodes = st["nodes"]
-    print("Farm on port %s: %d node(s), %d healthy, %d request(s) waiting" % (
-        cfg.get("port", 8900), len(nodes), sum(n["healthy"] for n in nodes), st["waiting"]))
+    llm = [n for n in nodes if n.get("kind") != "rpc"]
+    print("Farm on port %s: %d node(s), %d healthy, %d pool worker(s), %d request(s) waiting" % (
+        cfg.get("port", 8900), len(llm), sum(n["healthy"] for n in llm), len(nodes) - len(llm), st["waiting"]))
     print()
     fmt = "%-18s %-8s %-5s %-7s %-7s %-7s %s"
     print(fmt % ("NODE", "STATE", "BUSY", "SERVED", "FAILED", "TOK/S", "MODELS"))
@@ -88,6 +95,9 @@ def status():
         state = "up" if n["healthy"] else "DOWN"
         if not n["healthy"] and n["last_ok"]:
             state = "DOWN %dm" % ((time.time() - n["last_ok"]) // 60)
+        if n.get("kind") == "rpc":
+            print(fmt % (n["name"][:18], state, "-", "-", "-", "-", "(pool worker, lends %s GB)" % (n.get("mem_gb") or "?")))
+            continue
         print(fmt % (n["name"][:18], state, "%d/%d" % (n["inflight"], n["slots"]), n["served"], n["failed"],
                      n["tokens_per_second"] or "-", ", ".join(n["models"]) or "-"))
 
@@ -156,6 +166,119 @@ def model_cmd(args):
         sys.exit(__doc__.strip())
 
 
+POOL_UNIT = "/etc/systemd/system/anyjetson-pool.service"
+
+
+def gw(cfg, path, secret, body=None, timeout=30):
+    req = urllib.request.Request("http://127.0.0.1:%s%s" % (cfg.get("port", 8900), path),
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def opt(args, flag, default=None):
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else default
+
+
+def pool_cmd(args):
+    cfg = gateway_config()
+    if not cfg:
+        sys.exit("Pooled models run on the head. This node is not a head.")
+    sub = args[0] if args else "status"
+    nodes = gw(cfg, "/cluster", cfg["cluster_key"])["nodes"]
+    workers = [n for n in nodes if n.get("kind") == "rpc"]
+    if sub == "status":
+        if not workers:
+            print("No pool workers have joined. On a small board, install with: --role pool-worker --join ... --token ...")
+        for n in workers:
+            print("%-18s %-5s %s  lends %s GB" % (n["name"], "up" if n["healthy"] else "DOWN", n["url"], n.get("mem_gb") or "?"))
+        pooled = [n for n in nodes if n["name"] == "pool"]
+        if pooled:
+            print("Pooled model: %s (%s)" % (", ".join(pooled[0]["models"]) or "loading", "up" if pooled[0]["healthy"] else "DOWN"))
+        else:
+            print("No pooled model is running. Start one with: sudo anyjetson pool up --model ...")
+        return
+    if sub == "down":
+        subprocess.run(["systemctl", "disable", "--now", "anyjetson-pool.service"], check=False, capture_output=True)
+        if os.path.exists(POOL_UNIT):
+            os.remove(POOL_UNIT)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        gw(cfg, "/cluster/leave", cfg["join_token"], {"name": "pool"})
+        print("pooled model stopped; its memory is free again")
+        return
+    if sub != "up" or not opt(args, "--model"):
+        sys.exit(__doc__.strip())
+
+    build = read_env(os.path.join(ETC, "build.env"))
+    if not build.get("BIN_DIR") or not os.path.exists(os.path.join(build["BIN_DIR"], "llama-server")):
+        sys.exit("No anyjetson-llm build of llama.cpp on this head. Run the installer with --build-only first.")
+    live = [n for n in workers if n["healthy"]]
+    if not live:
+        sys.exit("No pool worker is up. Check: sudo anyjetson pool status")
+    model, ctx, mmproj, lazy = opt(args, "--model"), opt(args, "--ctx"), opt(args, "--mmproj"), "--lazy-load" in args
+    if not model.startswith("/"):
+        frag = model_fragments().get(model)
+        if not frag:
+            sys.exit("No model named %s on this head. Use a name from 'anyjetson model list' or a /path/file.gguf." % model)
+        lines = dict(l.split(" = ", 1) for l in open(frag).read().splitlines() if " = " in l)
+        model, ctx, mmproj = lines["model"], ctx or lines.get("c"), mmproj or lines.get("mmproj")
+        lazy = lazy or lines.get("lazy-mode") == "on"
+    if not os.path.exists(model):
+        sys.exit("Model file not found: %s" % model)
+    name = opt(args, "--name") or "pool-" + "".join(
+        c if c.isalnum() or c in "._-" else "-" for c in os.path.basename(model)[:-5].lower())[:57]
+    port = int(opt(args, "--port", "8091"))
+    endpoints = ",".join(n["url"].split("://", 1)[1] for n in live)
+    cmd = [os.path.join(build["BIN_DIR"], "llama-server"), "--host", "127.0.0.1", "--port", str(port), "-m", model,
+           "--alias", name, "-c", str(ctx or 8192), "-ngl", "999", "--parallel", "1", "--jinja", "--rpc", endpoints]
+    if mmproj:
+        cmd += ["--mmproj", mmproj]
+    if lazy:
+        cmd += ["--load-mode", "mmap", "--lazy-mode", "on"]
+    if opt(args, "--tensor-split"):
+        cmd += ["--tensor-split", opt(args, "--tensor-split")]
+    env = ["LD_LIBRARY_PATH=%s:%s/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia"
+           % (build["BIN_DIR"], build.get("CUDA_DIR", "/usr/local/cuda")),
+           "GGML_RPC_BATCH_REQUEST=1", "GGML_RPC_GRAPH_CACHE_MAX=32", "GGML_SCHED_EARLY_INPUTS=1"]
+    if build.get("SOC") == "tegra194":
+        env.append("GGML_CUDA_SM72_DENSE_ROWS=1")
+    pre = ""
+    if build.get("JETPACK") == "5":
+        # JetPack 5: the GPU allocator fails instead of reclaiming page cache, so empty it first.
+        pre = "ExecStartPre=+/bin/sh -c 'sync; echo 1 > /proc/sys/vm/drop_caches'\n"
+    unit = ("[Unit]\nDescription=anyjetson-llm: pooled model (%s) across %d worker(s)\nAfter=network-online.target\n\n"
+            "[Service]\nUser=anyjetson\nGroup=anyjetson\nWorkingDirectory=/var/lib/anyjetson-run\n%s%sExecStart=%s\n"
+            "Restart=on-failure\nRestartSec=10\n\n[Install]\nWantedBy=multi-user.target\n") % (
+        name, len(live), "".join("Environment=%s\n" % e for e in env), pre, " ".join(cmd))
+    with open(POOL_UNIT, "w") as f:
+        f.write(unit)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "enable", "anyjetson-pool.service"], check=False, capture_output=True)
+    subprocess.run(["systemctl", "restart", "anyjetson-pool.service"], check=False)
+    print("loading %s across this head and %d worker(s): %s" % (os.path.basename(model), len(live), endpoints))
+    print("(the first load sends the workers their share of the model over the network)")
+    deadline = time.time() + int(opt(args, "--wait", "900"))
+    up = False
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/health" % port, timeout=3) as r:
+                if r.status == 200:
+                    up = True
+                    break
+        except OSError:
+            pass
+        if subprocess.run(["systemctl", "is-failed", "--quiet", "anyjetson-pool.service"]).returncode == 0:
+            break
+        time.sleep(3)
+    if not up:
+        sys.exit("The pooled model did not come up. See: journalctl -u anyjetson-pool -n 60")
+    d = gw(cfg, "/cluster/join", cfg["join_token"], {
+        "name": "pool", "url": "http://127.0.0.1:%d" % port, "key": "", "kind": "llm", "slots": 1,
+        "board": "head + %d pool worker(s)" % len(live), "mem_gb": sum(int(n.get("mem_gb") or 0) for n in live)})
+    print("up. Ask the farm address for model '%s' (the farm sees: %s)" % (name, ", ".join(d.get("models") or [name])))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
@@ -164,6 +287,16 @@ def main():
         join_command()
     elif cmd == "model":
         model_cmd(sys.argv[2:])
+    elif cmd == "pool":
+        pool_cmd(sys.argv[2:])
+    elif cmd == "job":
+        here = os.path.dirname(os.path.realpath(__file__))
+        for d in ("/opt/anyjetson/bin", here):
+            if os.path.exists(os.path.join(d, "jobs.py")):
+                sys.path.insert(0, d)
+                break
+        import jobs
+        jobs.main(sys.argv[2:])
     else:
         sys.exit(__doc__.strip())
 

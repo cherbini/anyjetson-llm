@@ -7,8 +7,17 @@ weights, your own hardware.
 It reads the board, JetPack, memory and disks, picks the build flags, and
 installs the largest Qwen that fits, or any GGUF model you point it at.
 
-**Status: 0.3.** Single node and farm mode work. Pool mode (one model split
-across Jetsons) is next. See [Roadmap](#roadmap).
+**Status: 0.4.** Single node, farm mode, pool mode for small boards, and a job
+runner that puts the whole farm on one project. What has and has not been run
+on real hardware is listed under [Tested](#tested).
+
+| You have | Use | Guide |
+| --- | --- | --- |
+| One Jetson | the plain install | this page |
+| Several Jetsons that each hold the model | farm mode | this page |
+| Jetsons at different sites | farm mode over Tailscale | [docs/remote-nodes.md](docs/remote-nodes.md) |
+| Small boards that cannot hold the model | pool mode | [docs/pool-mode.md](docs/pool-mode.md) |
+| One project for the whole farm | `anyjetson job` | [docs/jobs.md](docs/jobs.md) |
 
 ## Local by design
 
@@ -152,6 +161,35 @@ already there.
 The gateway is one Python file with no dependencies
 ([`cluster/gateway.py`](cluster/gateway.py)).
 
+## Pool mode
+
+For boards too small to hold the model you want. They lend their GPU memory to
+one model on the head, which then appears at the farm address like any other.
+
+```bash
+# on each small board
+... | sudo bash -s -- --role pool-worker --join HEAD:8900 --token TOKEN
+# on the head
+sudo anyjetson pool up --model /path/to/model.gguf
+```
+
+It buys a bigger model, never a faster answer, and it only works on one wired
+switch. Read [docs/pool-mode.md](docs/pool-mode.md) before relying on it.
+
+## Jobs
+
+`anyjetson job` splits one project across the farm.
+
+```bash
+sudo anyjetson job map  --prompt-file p.txt --inputs ./docs --out ./out   # one prompt, many inputs
+sudo anyjetson job edit --repo ./project --tasks job.json                # many boards, one repository
+```
+
+`job edit` is built so boards do not collide: each task claims its files, boards
+return patches and only the coordinator writes, stale work is redone, shared
+files are assembled from fragments, and a test command can gate every merge.
+See [docs/jobs.md](docs/jobs.md).
+
 ## Fresh or used
 
 A freshly flashed Jetson just installs. A Jetson that already runs a local
@@ -181,18 +219,44 @@ installer says so instead of rebooting.
 - A build with CUDA, RPC and `GGML_CUDA_NO_VMM`, the last of which stops image
   prompts crashing on Tegra.
 
+## Tested
+
+Run on the reference node (AGX Xavier 32 GB, JetPack 5):
+
+- `--check`, `--build-only` (a full llama.cpp build with CUDA, RPC and the
+  patches), and adopting it as a farm head.
+- Farm requests through the gateway: plain, streamed, queued, wrong key.
+- The RPC pooling mechanism, by hand, with the worker on the same board over
+  loopback. The numbers are in [docs/pool-mode.md](docs/pool-mode.md).
+
+Run against stand-ins only (`tests/`):
+
+- The install decisions for every JetPack generation and board size.
+- Gateway routing, failover and joining with several nodes.
+- The job runner's claims, reruns, fragments and test gate with several
+  workers.
+
+Not yet run anywhere:
+
+- A full install through the installer on a blank board.
+- The `--role pool-worker` install and `anyjetson pool up` on real boards.
+- `anyjetson job` against a real model.
+- Any Orin or Thor, and JetPack 6 or 7.
+- Two or more real boards in a farm or a pool, and a join over Tailscale.
+
+If you run one of these, please open an issue with the `--check` output and
+what happened.
+
 ## Roadmap
 
-1. **Single node** (done).
-2. **Farm mode** (this version).
-3. **Pool mode**: one model split across nodes on the same wired network using
-   llama.cpp RPC, for boards too small to hold the model alone.
-4. **Prebuilt binaries** per JetPack, to skip the compile. `--build-only`
-   already produces them on a board without starting anything.
+- Prebuilt binaries per JetPack, to skip the hour of compiling. `--build-only`
+  already produces them on a board without starting anything.
+- Copying models from the head over the LAN instead of downloading again.
+- Batched test runs in `job edit`.
 
 ## Credit
 
-Pool mode builds on [XavierNX-LLM](https://github.com/Ar-Ray-code/XavierNX-LLM)
+Pool mode is built on [XavierNX-LLM](https://github.com/Ar-Ray-code/XavierNX-LLM)
 by Ar-Ray-code, which runs Qwen4-35B-A3B across five Xavier NX boards. Its
 llama.cpp patches are included unmodified in
 [`patches/xaviernx-llm/`](patches/xaviernx-llm/), and this installer pins the
@@ -204,14 +268,12 @@ from a working AGX Xavier 32 GB that serves Qwen4-35B-A3B day to day.
 ## Tests
 
 ```bash
-tests/run.sh
-tests/test_gateway.py
+tests/run.sh             # install decisions on synthetic Jetsons
+tests/test_gateway.py    # farm gateway against stand-in model servers
+tests/test_jobs.py       # job runner against a scripted farm
 ```
 
-The first runs `--check` against synthetic Jetsons of each generation and
-checks the decisions. The second runs the farm gateway against stand-in model
-servers: routing, queueing, failover, streaming, joining. Both test the logic,
-not the hardware.
+These test the logic, not the hardware.
 
 ## License
 

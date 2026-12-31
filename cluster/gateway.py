@@ -22,10 +22,10 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 AUTO_MODELS = (None, "", "auto", "default")
 TPS_RE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
-NODE_FIELDS = ("name", "url", "key", "slots", "board", "mem_gb", "jetpack", "version", "joined")
+NODE_FIELDS = ("name", "url", "key", "kind", "slots", "board", "mem_gb", "jetpack", "version", "joined")
 
 
 TAILNET = ipaddress.ip_network("100.64.0.0/10")   # Tailscale and other carrier-grade NAT space
@@ -52,7 +52,10 @@ class Node:
     def __init__(self, d):
         self.name = str(d["name"])
         self.url = str(d["url"]).rstrip("/")
-        self.key = str(d.get("key", ""))
+        self.key = str(d.get("key") or "")
+        # "llm": a node that answers requests. "rpc": a pool worker that lends its
+        # GPU to a pooled model on the head and never answers requests itself.
+        self.kind = "rpc" if d.get("kind") == "rpc" else "llm"
         self.slots = max(1, int(d.get("slots") or 1))
         self.board = d.get("board")
         self.mem_gb = d.get("mem_gb")
@@ -119,6 +122,18 @@ class Cluster:
     def probe(self, node):
         """A node is healthy when /health answers 200; its model list comes from /v1/models."""
         ok, models = False, []
+        if node.kind == "rpc":
+            u = urllib.parse.urlsplit(node.url)
+            try:
+                socket.create_connection((u.hostname, u.port or 50052), timeout=3).close()
+                ok = True
+            except OSError:
+                ok = False
+            with self.cond:
+                node.healthy = ok
+                if ok:
+                    node.last_ok = int(time.time())
+            return
         try:
             status, _ = fetch(node.url + "/health", None, 4)
             if status == 200:
@@ -156,8 +171,8 @@ class Cluster:
             self.waiting += 1
             try:
                 while True:
-                    cands = [n for n in self.nodes.values() if n.healthy and n.name not in exclude
-                             and (model is None or model in n.models)]
+                    cands = [n for n in self.nodes.values() if n.healthy and n.kind == "llm"
+                             and n.name not in exclude and (model is None or model in n.models)]
                     if not cands:
                         return None, "no_node"
                     free = [n for n in cands if n.inflight < n.slots]
@@ -242,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/health":
             st = c.status()
-            healthy = sum(1 for n in st["nodes"] if n["healthy"])
+            healthy = sum(1 for n in st["nodes"] if n["healthy"] and n["kind"] == "llm")
             return self.send_json(200 if healthy else 503, {"status": "ok" if healthy else "no healthy nodes",
                                                              "nodes": len(st["nodes"]), "healthy": healthy})
         if not self.authed(c.cfg["cluster_key"]):
@@ -267,7 +282,8 @@ class Handler(BaseHTTPRequestHandler):
                 d = json.loads(body)
                 if path == "/cluster/leave":
                     return self.send_json(200, {"ok": c.remove(str(d["name"]))})
-                if not re.match(r"^https?://[^/\s]+$", str(d["url"]).rstrip("/")):
+                scheme = "rpc" if d.get("kind") == "rpc" else "https?"
+                if not re.match(r"^%s://[^/\s]+$" % scheme, str(d["url"]).rstrip("/")):
                     raise ValueError("url")
                 if not re.match(r"^[A-Za-z0-9._-]{1,63}$", str(d["name"])):
                     raise ValueError("name")
@@ -278,7 +294,7 @@ class Handler(BaseHTTPRequestHandler):
                                       "This farm does not forward to hosted services.")
                 node = c.upsert({f: d.get(f) for f in NODE_FIELDS if f != "joined"})
             except (ValueError, KeyError, TypeError):
-                return self.error(400, "bad_request", "Expected JSON with a name and an http:// url.")
+                return self.error(400, "bad_request", "Expected JSON with a name and an http:// url (rpc:// for a pool worker).")
             return self.send_json(200, {"ok": True, "name": node.name, "reachable": node.healthy,
                                         "models": node.models, "nodes": len(c.nodes)})
         if not self.authed(c.cfg["cluster_key"]):

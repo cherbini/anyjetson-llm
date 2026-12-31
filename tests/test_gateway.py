@@ -250,6 +250,26 @@ class GatewayTest(unittest.TestCase):
         for host in ("8.8.8.8", "100.128.0.1", "172.32.0.1", "no-such-host.invalid"):
             self.assertFalse(gateway.is_private_host(host), host)
 
+    def test_pool_workers_are_listed_but_never_get_requests(self):
+        import socket
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        port = listener.getsockname()[1]
+        code, d, _ = call(self.gw + "/cluster/join", "jt", {"name": "nano-1", "kind": "rpc", "mem_gb": 8,
+                                                           "url": "rpc://127.0.0.1:%d" % port})
+        self.assertEqual((code, d["reachable"]), (200, True), d)
+        self.assertEqual(call(self.gw + "/cluster/join", "jt", {"name": "bad", "kind": "rpc", "url": self.a.url})[0], 400)
+        st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
+        self.assertEqual((st["nano-1"]["kind"], st["alpha"]["kind"]), ("rpc", "llm"))
+        for _ in range(4):
+            self.assertEqual(self.chat()[1]["node"], "alpha")
+        self.assertEqual(call(self.gw + "/health")[1]["healthy"], 1)
+        listener.close()
+        time.sleep(0.6)
+        st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
+        self.assertFalse(st["nano-1"]["healthy"])
+
     def test_leave(self):
         self.join_b()
         self.assertTrue(call(self.gw + "/cluster/leave", "jt", {"name": "bravo"})[1]["ok"])

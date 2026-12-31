@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 REPO_URL="https://github.com/cherbini/anyjetson-llm"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 # The commit the XavierNX-LLM patches apply to. Every node of a cluster must run
@@ -24,6 +24,8 @@ SVC_USER="anyjetson"
 UNIT_SERVER="anyjetson-llama.service"
 UNIT_GUARD="anyjetson-cache-guard.service"
 UNIT_GATEWAY="anyjetson-gateway.service"
+UNIT_RPC="anyjetson-rpc.service"
+UNIT_POOL="anyjetson-pool.service"
 RUN_DIR="/var/lib/anyjetson-run"
 
 # Test hook: tests/run.sh points this at a fixture tree. Never set it on a real node.
@@ -43,7 +45,9 @@ POWER="max"             # max | keep
 SKIP_MODEL=0
 PURGE=0
 POWER_PENDING=0
-ROLE="single"           # single | head
+ROLE="single"           # single | head | pool-worker
+TS_AUTHKEY=""
+RPC_PORT=50052
 JOIN=""                 # head address[:port] to join
 TOKEN=""
 GW_PORT=8900
@@ -95,6 +99,13 @@ Farm mode (many Jetsons behind one address):
   --adopt-existing URL  With --role head: put the gateway in front of a llama-server that is
                         already running at URL, and install nothing else. Needs --adopt-key-file.
   --adopt-key-file FILE File holding that server's key as LLAMA_API_KEY=...
+  --tailscale-authkey K Install Tailscale if needed and connect with this key before joining.
+                        For a node at another site. See docs/remote-nodes.md.
+
+Pool mode (small boards lend their GPU to one model on the head; same wired switch only):
+  --role pool-worker    Build llama.cpp and run only its RPC worker. No model is downloaded.
+                        Needs --join and --token. See docs/pool-mode.md.
+  --rpc-port N          Port for the RPC worker (default 50052).
 
   --uninstall           Stop and remove the services and $PREFIX. Add --purge to delete the models too.
   -h, --help            This text.
@@ -130,6 +141,8 @@ while [[ $# -gt 0 ]]; do
     --gateway-port) GW_PORT="${2:?--gateway-port needs a number}"; shift ;;
     --name) NODE_NAME="${2:?--name needs a name}"; shift ;;
     --adopt-existing) ADOPT_URL="${2:?--adopt-existing needs a URL}"; shift ;;
+    --tailscale-authkey) TS_AUTHKEY="${2:?--tailscale-authkey needs a key}"; shift ;;
+    --rpc-port) RPC_PORT="${2:?--rpc-port needs a number}"; shift ;;
     --adopt-key-file) ADOPT_KEY_FILE="${2:?--adopt-key-file needs a path}"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
@@ -139,9 +152,11 @@ done
 
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port must be a number" >&2; exit 2; }
 [[ "$GW_PORT" =~ ^[0-9]+$ ]] || { echo "--gateway-port must be a number" >&2; exit 2; }
-case "$ROLE" in single|head) ;; *) echo "--role must be head or single" >&2; exit 2 ;; esac
+case "$ROLE" in single|head|pool-worker) ;; *) echo "--role must be head, pool-worker or single" >&2; exit 2 ;; esac
+[[ "$RPC_PORT" =~ ^[0-9]+$ ]] || { echo "--rpc-port must be a number" >&2; exit 2; }
+if [[ "$ROLE" == "pool-worker" && -z "$JOIN" ]]; then echo "--role pool-worker needs --join and --token." >&2; exit 2; fi
 if [[ -n "$JOIN" ]]; then
-  [[ "$ROLE" == "single" ]] || { echo "A head cannot --join another head." >&2; exit 2; }
+  [[ "$ROLE" != "head" ]] || { echo "A head cannot --join another head." >&2; exit 2; }
   [[ -n "$TOKEN" ]] || { echo "--join needs --token (the head prints both)." >&2; exit 2; }
 fi
 if [[ -n "$ADOPT_URL" ]]; then
@@ -558,7 +573,8 @@ report() {
       [[ -n "$MODEL_NOTE" ]] && row "" "$MODEL_NOTE"
     fi
     row "Serve on" "port $PORT, with an API key"
-    if [[ "$ROLE" == "head" ]]; then row "Farm" "head: gateway on port $GW_PORT"
+    if [[ "$ROLE" == "pool-worker" ]]; then row "Pool" "RPC worker on port $RPC_PORT for the head at $JOIN; no model of its own"
+    elif [[ "$ROLE" == "head" ]]; then row "Farm" "head: gateway on port $GW_PORT"
     elif [[ -n "$JOIN" ]]; then row "Farm" "joins the head at $JOIN"; fi
     row "Tegra guard" "$( (( USE_GUARD )) && printf 'on (page-cache workaround for JetPack 5)' || printf 'off')"
   fi
@@ -706,6 +722,7 @@ build_llama() {
   want="$LLAMA_COMMIT cuda=$CUDA_VER arch=${CUDA_ARCH:-native} patches=$psum"
   if [[ -x "$bld/bin/llama-server" && -f "$stamp" && "$(cat "$stamp")" == "$want" ]]; then
     say "already built for this configuration; skipping"
+    write_build_env
     return 0
   fi
   mkdir -p "$src"
@@ -743,6 +760,14 @@ build_llama() {
     || die "Build failed. See $DATA_DIR/logs/build.log"
   [[ -x "$bld/bin/llama-server" ]] || die "Build finished but llama-server is missing."
   printf '%s' "$want" > "$stamp"
+  write_build_env
+}
+
+# Where the binaries are, for the pool commands of the anyjetson tool.
+write_build_env() {
+  mkdir -p "$ETC"
+  printf 'BIN_DIR=%s\nCUDA_DIR=%s\nSOC=%s\nJETPACK=%s\nLLAMA_COMMIT=%s\n' \
+    "$DATA_DIR/build/bin" "$CUDA_DIR" "$SOC" "$JETPACK" "$LLAMA_COMMIT" > "$ETC/build.env"
 }
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -979,6 +1004,7 @@ install_gateway() {
   fi
   install -m 755 "$REPO_DIR/cluster/gateway.py" "$PREFIX/bin/gateway.py"
   install -m 755 "$REPO_DIR/cluster/anyjetson" /usr/local/bin/anyjetson
+  install -m 644 "$REPO_DIR/cluster/jobs.py" "$PREFIX/bin/jobs.py"
   local local_url="http://127.0.0.1:$PORT" key_file="$ETC/llama-server.env"
   if [[ -n "$ADOPT_URL" ]]; then local_url="$ADOPT_URL"; key_file="$ADOPT_KEY_FILE"; fi
   GW_CFG="$ETC/gateway.json" GW_NODES="$RUN_DIR/nodes.json" GW_PORT="$GW_PORT" \
@@ -1035,24 +1061,49 @@ UNIT
   say "gateway is up and sees this node's model server"
 }
 
-# A worker tells the head where it is and hands over its API key, so the head
-# can send it work. Meant for a private network (Tailscale or a trusted LAN).
+# Works out the head's address and which of this Jetson's addresses faces it.
+resolve_head() {
+  local head_host="${JOIN%%:*}"
+  HEAD_PORT=8900
+  [[ "$JOIN" == *:* ]] && HEAD_PORT="${JOIN##*:}"
+  HEAD_IP="$(getent ahostsv4 "$head_host" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  [[ -n "$HEAD_IP" ]] || die "Cannot resolve the head address '$head_host'."
+  MY_IP="$(ip -4 route get "$HEAD_IP" 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1 || true)"
+  [[ -n "$MY_IP" ]] || die "No route from this Jetson to the head at $HEAD_IP. Is Tailscale up on both?"
+}
+
+# For a node at another site: get onto the owner's Tailscale network first.
+setup_tailscale() {
+  [[ -n "$TS_AUTHKEY" ]] || return 0
+  step "Connecting to Tailscale"
+  if ! have tailscale; then
+    say "installing Tailscale"
+    curl -fsSL https://tailscale.com/install.sh | sh >/dev/null 2>&1 || die "Could not install Tailscale."
+  fi
+  tailscale up --authkey "$TS_AUTHKEY" --hostname "$(node_name)" >/dev/null \
+    || die "Tailscale did not accept the key. It may be used up or expired; ask for a new one."
+  TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+  say "connected as $(node_name) (${TS_IP:-no address yet})"
+}
+
+# A node tells the head where it is. A farm node also hands over its API key, so
+# the head can send it work. Meant for a private network (Tailscale or a LAN).
 join_cluster() {
   step "Joining the farm at $JOIN"
-  local head_host="${JOIN%%:*}" head_port=8900 head_ip my_ip
-  [[ "$JOIN" == *:* ]] && head_port="${JOIN##*:}"
-  head_ip="$(getent ahostsv4 "$head_host" 2>/dev/null | awk 'NR==1{print $1}' || true)"
-  [[ -n "$head_ip" ]] || die "Cannot resolve the head address '$head_host'."
-  my_ip="$(ip -4 route get "$head_ip" 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1 || true)"
-  [[ -n "$my_ip" ]] || die "No route from this Jetson to the head at $head_ip. Is Tailscale up on both?"
-  J_URL="http://$head_ip:$head_port/cluster/join" J_TOKEN="$TOKEN" N_NAME="$(node_name)" \
-  N_URL="http://$my_ip:$PORT" N_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$ETC/llama-server.env" | head -1)" \
-  N_BOARD="$BOARD_MODEL" N_MEM="$MEM_GB" N_JP="$JETPACK" N_VER="$VERSION" python3 - <<'PY' \
+  resolve_head
+  local kind="llm" url="http://$MY_IP:$PORT" key=""
+  if [[ "$ROLE" == "pool-worker" ]]; then
+    kind="rpc"; url="rpc://$MY_IP:$RPC_PORT"
+  else
+    key="$(sed -n 's/^LLAMA_API_KEY=//p' "$ETC/llama-server.env" | head -1)"
+  fi
+  J_URL="http://$HEAD_IP:$HEAD_PORT/cluster/join" J_TOKEN="$TOKEN" N_NAME="$(node_name)" N_KIND="$kind" \
+  N_URL="$url" N_KEY="$key" N_BOARD="$BOARD_MODEL" N_MEM="$MEM_GB" N_JP="$JETPACK" N_VER="$VERSION" python3 - <<'PY' \
     || die "Could not join the farm. Check the address, the token, and that the head can reach this Jetson."
 import json, os, sys, urllib.error, urllib.request
 body = {"name": os.environ["N_NAME"], "url": os.environ["N_URL"], "key": os.environ["N_KEY"], "slots": 1,
-        "board": os.environ["N_BOARD"], "mem_gb": int(os.environ["N_MEM"] or 0), "jetpack": os.environ["N_JP"],
-        "version": os.environ["N_VER"]}
+        "kind": os.environ["N_KIND"], "board": os.environ["N_BOARD"], "mem_gb": int(os.environ["N_MEM"] or 0),
+        "jetpack": os.environ["N_JP"], "version": os.environ["N_VER"]}
 req = urllib.request.Request(os.environ["J_URL"], data=json.dumps(body).encode(),
     headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["J_TOKEN"]})
 try:
@@ -1067,7 +1118,83 @@ if not d.get("reachable"):
              % (d.get("name"), os.environ["N_URL"]))
 print("joined as %s; the farm now has %d node(s)" % (d["name"], d["nodes"]))
 PY
-  printf 'CLUSTER_HEAD=%s:%s\n' "$head_ip" "$head_port" >> "$ETC/node.env"
+  printf 'CLUSTER_HEAD=%s:%s\n' "$HEAD_IP" "$HEAD_PORT" >> "$ETC/node.env"
+}
+
+# Pool worker: lends this board's GPU to a model that lives on the head.
+# llama.cpp's RPC protocol has no authentication, so the worker listens only on
+# the address that faces the head, never on every interface.
+install_rpc_worker() {
+  step "Starting the pool worker on $MY_IP:$RPC_PORT"
+  ensure_user
+  mkdir -p "$DATA_DIR/rpc-cache"; chown "$SVC_USER":"$SVC_USER" "$DATA_DIR/rpc-cache"
+  local sm72=""
+  [[ "$SOC" == "tegra194" ]] && sm72="Environment=GGML_CUDA_SM72_DENSE_ROWS=1"
+  cat > "/etc/systemd/system/$UNIT_RPC" <<UNIT
+[Unit]
+Description=anyjetson-llm: pool worker (llama.cpp RPC)
+Documentation=$REPO_URL
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=$DATA_DIR
+
+[Service]
+User=$SVC_USER
+Group=$SVC_USER
+WorkingDirectory=$RUN_DIR
+Environment=LD_LIBRARY_PATH=$DATA_DIR/build/bin:$CUDA_DIR/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia
+# Tensors the head sends are cached here, so a reload does not cross the network again.
+Environment=LLAMA_CACHE=$DATA_DIR/rpc-cache
+Environment=XDG_CACHE_HOME=$DATA_DIR/rpc-cache
+# XavierNX-LLM patch switches. The graph cache limit must match the head's.
+Environment=GGML_RPC_BATCH_REQUEST=1
+Environment=GGML_RPC_GRAPH_CACHE_MAX=32
+$sm72
+ExecStart=$DATA_DIR/build/bin/ggml-rpc-server -H $MY_IP -p $RPC_PORT -c
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable "$UNIT_RPC" >/dev/null 2>&1
+  systemctl restart "$UNIT_RPC"
+  sleep 3
+  systemctl is-active --quiet "$UNIT_RPC" || die "The pool worker did not start. See: journalctl -u $UNIT_RPC -n 40"
+}
+
+do_pool_worker() {
+  need_root
+  SKIP_MODEL=1
+  detect_all
+  report
+  (( ${#BLOCKERS[@]} )) && die "This Jetson is not ready. See 'Cannot install yet' above."
+  mkdir -p "$DATA_DIR/logs" "$PREFIX" "$ETC"
+  set_power
+  setup_tailscale
+  install_packages
+  locate_repo
+  build_llama
+  resolve_head
+  install_rpc_worker
+  cat > "$ETC/node.env" <<EOF
+# Written by anyjetson-llm $VERSION on $(date -u +%Y-%m-%dT%H:%M:%SZ)
+ANYJETSON_VERSION=$VERSION
+ROLE=pool-worker
+BOARD="$BOARD_MODEL"
+SOC=$SOC
+JETPACK=$JETPACK
+MEM_GB=$MEM_GB
+DATA_DIR=$DATA_DIR
+RPC=$MY_IP:$RPC_PORT
+MODEL_ID=none
+EOF
+  join_cluster
+  step "Done"
+  say "This board now lends its GPU to the head at $HEAD_IP. It holds no model of its own."
+  say "On the head, start a pooled model with: sudo anyjetson pool up --model <name or /path.gguf>"
+  say "Logs: journalctl -u $UNIT_RPC -f"
 }
 
 farm_summary() {
@@ -1109,7 +1236,8 @@ do_uninstall() {
   step "Removing anyjetson-llm"
   local data=""
   [[ -r "$ETC/node.env" ]] && data="$(sed -n 's/^DATA_DIR=//p' "$ETC/node.env")"
-  systemctl disable --now "$UNIT_GATEWAY" "$UNIT_GUARD" "$UNIT_SERVER" >/dev/null 2>&1 || true
+  systemctl disable --now "$UNIT_POOL" "$UNIT_RPC" "$UNIT_GATEWAY" "$UNIT_GUARD" "$UNIT_SERVER" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$UNIT_POOL" "/etc/systemd/system/$UNIT_RPC"
   rm -f "/etc/systemd/system/$UNIT_GATEWAY" "/etc/systemd/system/$UNIT_GUARD" "/etc/systemd/system/$UNIT_SERVER"
   rm -f /usr/local/bin/anyjetson "$RUN_DIR/nodes.json"
   systemctl daemon-reload
@@ -1151,6 +1279,7 @@ do_install() {
   fi
   mkdir -p "$DATA_DIR/logs" "$PREFIX"
   set_power
+  setup_tailscale
   install_packages
   locate_repo
   build_llama
@@ -1174,7 +1303,10 @@ main() {
     check) detect_all; report ;;
     uninstall) do_uninstall ;;
     build) do_build_only ;;
-    install) if [[ -n "$ADOPT_URL" ]]; then do_adopt_head; else do_install; fi ;;
+    install)
+      if [[ -n "$ADOPT_URL" ]]; then do_adopt_head
+      elif [[ "$ROLE" == "pool-worker" ]]; then do_pool_worker
+      else do_install; fi ;;
   esac
 }
 
