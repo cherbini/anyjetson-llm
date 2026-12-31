@@ -323,7 +323,7 @@ model_plan() {
 }
 
 # ---- verdict -------------------------------------------------------------------------
-# SUPPORT: proven | untested | unsupported.  BLOCKERS: reasons an install cannot start.
+# SUPPORT: reference | untested | unsupported.  BLOCKERS: reasons an install cannot start.
 assess() {
   BLOCKERS=(); SUPPORT="untested"; SUPPORT_WHY=""
   if (( ! IS_JETSON )); then
@@ -336,7 +336,7 @@ assess() {
   elif [[ -z "$JETPACK" ]]; then
     SUPPORT_WHY="the L4T version could not be read; treating it as a current JetPack"
   elif [[ "$JETPACK" == "5" && "$SOC" == "tegra194" ]]; then
-    SUPPORT="proven"; SUPPORT_WHY="the same generation as the reference node (AGX Xavier, JetPack 5)"
+    SUPPORT="reference"; SUPPORT_WHY="same board family and JetPack as the node this recipe comes from"
   else
     SUPPORT_WHY="same recipe as the reference node, not yet run on this board and JetPack"
   fi
@@ -415,7 +415,8 @@ report() {
     local c kind name act
     for c in "${CONFLICTS[@]}"; do
       IFS='|' read -r kind name act <<<"$c"
-      row "$kind $name" "--wipe would $act"
+      if [[ "$kind" == "port" ]]; then row "port $name" "in use; $act"
+      else row "$kind $name" "--wipe would $act"; fi
     done
   else
     say "Already on this Jetson: nothing that collides with the install."

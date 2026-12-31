@@ -43,9 +43,9 @@ mk xavier "Jetson-AGX" "nvidia,galen nvidia,jetson-xavier nvidia,tegra194" \
 printf '[Service]\nExecStart=/mnt/nvme/llama/build/bin/llama-server --port 8090\n' > "$TMP/xavier/etc/systemd/system/llama-server.service"
 printf '[Service]\nExecStart=/usr/bin/python3 /home/x/photo.py\n' > "$TMP/xavier/etc/systemd/system/photo.service"
 ANYJETSON_FAKE_PORT_BUSY=1 expect xavier \
-  "Xavier, tegra194" "JetPack            5 (L4T 35.6.4)" "sm_72" "Status             proven" \
+  "Xavier, tegra194" "JetPack            5 (L4T 35.6.4)" "sm_72" "Status             reference" \
   "UD-Q3_K_XL" "large tier" "/mnt/nvme/anyjetson" "Tegra guard        on" \
-  "service llama-server.service" "port 8090" "Result: READY WITH --wipe"
+  "service llama-server.service" "port 8090          in use" "Result: READY WITH --wipe"
 if grep -q "photo.service" <<<"$(ANYJETSON_TEST_ROOT="$TMP/xavier" bash ./install.sh --check)"; then
   echo "FAIL xavier: an unrelated service was listed as a conflict"; fail=$((fail+1)); fi
 
