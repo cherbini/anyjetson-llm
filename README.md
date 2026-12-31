@@ -254,12 +254,12 @@ Not yet run anywhere:
 If you run one of these, please open an issue with the `--check` output and
 what happened.
 
-## Roadmap
+## Roadmap and experiments
 
-- Prebuilt binaries per JetPack, to skip the hour of compiling. `--build-only`
-  already produces them on a board without starting anything.
-- Copying models from the head over the LAN instead of downloading again.
-- Batched test runs in `job edit`.
+- [docs/roadmap.md](docs/roadmap.md): what is planned and where each idea came
+  from.
+- [experiments/](experiments/README.md): every measured number behind a claim
+  on this page, with its method and its limits.
 
 ## Credit
 
@@ -271,6 +271,10 @@ llama.cpp commit they apply to. See [NOTICE](NOTICE).
 
 The single-node recipe (build flags, router presets, the cache guard) comes
 from a working AGX Xavier 32 GB that serves Qwen4-35B-A3B day to day.
+
+The experiment log, and several roadmap ideas, follow the example of
+[quake3-model](https://github.com/bigattichouse/quake3-model) by bigattichouse.
+No code from it is used here.
 
 ## Tests
 

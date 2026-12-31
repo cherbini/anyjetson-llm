@@ -3,6 +3,9 @@
 
   sudo anyjetson status         nodes, their models and load
   sudo anyjetson join-command   the command a new Jetson runs to join this head
+  sudo anyjetson bench [--node NAME] [--model NAME] [--tokens 128]
+                                the standard speed test, one node at a time; results are
+                                kept in /var/lib/anyjetson-run/bench.jsonl
   sudo anyjetson model list     models this node serves
   sudo anyjetson model add SRC [--model-name N] [--ctx N] [--mmproj SRC] [--sha256 HEX] [--lazy-load]
                                 add any GGUF: an https link, a Hugging Face path
@@ -167,6 +170,78 @@ def model_cmd(args):
         sys.exit(__doc__.strip())
 
 
+# The standard test. Changing these prompts makes old and new results incomparable,
+# so they are part of the method: three kinds of text, 128 tokens each, temperature 0.
+BENCH_PROMPTS = (
+    ("prose", "Explain in plain words how a sailboat can sail upwind. About 120 words."),
+    ("code", "Write a Python function that parses an ISO 8601 date string and returns a datetime, with error handling."),
+    ("list", "List ten common knots used on sailboats with one line on what each is for."),
+)
+
+
+def bench_cmd(args):
+    cfg = gateway_config()
+    node_env = read_env(os.path.join(ETC, "node.env"))
+    tokens = int(opt(args, "--tokens", "128"))
+    targets = []                                   # (name, board, model, url, key, extra headers)
+    if cfg:
+        nodes = gw(cfg, "/cluster", cfg["cluster_key"])["nodes"]
+        for n in nodes:
+            if n.get("kind") == "rpc" or not n["healthy"] or (opt(args, "--node") and n["name"] != opt(args, "--node")):
+                continue
+            model = opt(args, "--model") or (n["models"][0] if n["models"] else None)
+            if not model or (opt(args, "--model") and model not in n["models"]):
+                continue
+            targets.append((n["name"], n.get("board") or "?", model, "http://127.0.0.1:%s" % cfg.get("port", 8900),
+                            cfg["cluster_key"], {"X-Anyjetson-Node": n["name"]}))
+    elif node_env.get("PORT"):
+        key = read_env(os.path.join(ETC, "llama-server.env")).get("LLAMA_API_KEY", "")
+        targets.append((subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip() or "this-node",
+                        node_env.get("BOARD", "?"), opt(args, "--model") or node_env.get("MODEL_ID"),
+                        "http://127.0.0.1:%s" % node_env["PORT"], key, {}))
+    if not targets:
+        sys.exit("Nothing to test: no healthy node serves that model.")
+
+    def ask(url, key, headers, model, prompt, n):
+        body = {"model": model, "stream": False, "temperature": 0, "max_tokens": n,
+                "messages": [{"role": "user", "content": prompt}], "chat_template_kwargs": {"enable_thinking": False}}
+        h = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+        h.update(headers)
+        req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(), headers=h)
+        with urllib.request.urlopen(req, timeout=1800) as r:
+            return json.load(r).get("timings", {})
+
+    print("Standard test: %d prompts x %d tokens, temperature 0, after one warm-up request." % (len(BENCH_PROMPTS), tokens))
+    print()
+    fmt = "%-18s %-30s %8s %8s %8s   %s"
+    print(fmt % ("NODE", "MODEL", "DECODE", "LOW", "HIGH", "PROMPT"))
+    rows = []
+    for name, board, model, url, key, headers in targets:
+        try:
+            ask(url, key, headers, model, "Say hello.", 8)             # loads the model; not counted
+            got = [ask(url, key, headers, model, p, tokens) for _, p in BENCH_PROMPTS]
+        except OSError as e:
+            print(fmt % (name[:18], model[:30], "failed", "", "", str(e)[:40]))
+            continue
+        dec = sorted(t.get("predicted_per_second", 0.0) for t in got)
+        pro = sorted(t.get("prompt_per_second", 0.0) for t in got)
+        row = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "node": name, "board": board, "model": model,
+               "tokens": tokens, "decode_tok_s": round(dec[len(dec) // 2], 2), "decode_low": round(dec[0], 2),
+               "decode_high": round(dec[-1], 2), "prompt_tok_s": round(pro[len(pro) // 2], 1),
+               "by_prompt": {k: round(t.get("predicted_per_second", 0.0), 2) for (k, _), t in zip(BENCH_PROMPTS, got)}}
+        rows.append(row)
+        print(fmt % (name[:18], model[:30], row["decode_tok_s"], row["decode_low"], row["decode_high"], row["prompt_tok_s"]))
+    print()
+    print("DECODE is the median tokens/second across the prompts.")
+    try:
+        with open("/var/lib/anyjetson-run/bench.jsonl", "a") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        print("Saved to /var/lib/anyjetson-run/bench.jsonl")
+    except OSError:
+        pass
+
+
 POOL_UNIT = "/etc/systemd/system/anyjetson-pool.service"
 
 
@@ -301,6 +376,8 @@ def main():
         model_cmd(sys.argv[2:])
     elif cmd == "pool":
         pool_cmd(sys.argv[2:])
+    elif cmd == "bench":
+        bench_cmd(sys.argv[2:])
     elif cmd == "job":
         here = os.path.dirname(os.path.realpath(__file__))
         for d in ("/opt/anyjetson/bin", here):

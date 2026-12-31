@@ -22,7 +22,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 AUTO_MODELS = (None, "", "auto", "default")
 POOL_NODE = "pool"      # the name `anyjetson pool up` registers the pooled model under
 TPS_RE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
@@ -338,6 +338,15 @@ class Handler(BaseHTTPRequestHandler):
                               "No healthy node has model '%s'. Available: %s" % (model, ", ".join(c.all_models()) or "none"))
         deadline = time.time() + c.cfg.get("queue_seconds", 900)
         tried = set()
+        # X-Anyjetson-Node pins a request to one node: for benchmarks, and for
+        # checking one node's work against another's.
+        pin = self.headers.get("X-Anyjetson-Node")
+        if pin:
+            with c.cond:
+                target = c.nodes.get(pin)
+                if target is None or target.kind != "llm":
+                    return self.error(404, "no_such_node", "No node named '%s' answers requests." % pin)
+                tried = set(c.nodes) - {pin}
         while True:
             node, why = c.acquire(model, tried, deadline)
             if node is None:

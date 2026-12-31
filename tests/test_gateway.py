@@ -295,6 +295,22 @@ class GatewayTest(unittest.TestCase):
         st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
         self.assertEqual((st["nano-1"]["healthy"], st["nano-1"]["in_use"]), (False, False))
 
+    def test_a_request_can_be_pinned_to_one_node(self):
+        self.join_b()
+        for _ in range(3):
+            req = urllib.request.Request(self.gw + "/v1/chat/completions",
+                                         data=json.dumps({"model": "auto", "messages": []}).encode(),
+                                         headers={"Authorization": "Bearer ck", "Content-Type": "application/json",
+                                                  "X-Anyjetson-Node": "bravo"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                self.assertEqual(json.load(r)["node"], "bravo")
+        self.assertEqual(len(self.a.hits), 0)
+        req = urllib.request.Request(self.gw + "/v1/chat/completions", data=b'{"messages": []}',
+                                     headers={"Authorization": "Bearer ck", "X-Anyjetson-Node": "nobody"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(e.exception.code, 404)
+
     def test_leave(self):
         self.join_b()
         self.assertTrue(call(self.gw + "/cluster/leave", "jt", {"name": "bravo"})[1]["ok"])
