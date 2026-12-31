@@ -254,8 +254,20 @@ class GatewayTest(unittest.TestCase):
         import socket
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
-        listener.listen(5)
+        listener.listen(16)
+        listener.settimeout(0.05)
         port = listener.getsockname()[1]
+        accepts, stop = [], threading.Event()
+
+        def accept_loop():          # like a real worker: take each connection as it comes
+            while not stop.is_set():
+                try:
+                    listener.accept()[0].close()
+                    accepts.append(time.time())
+                except OSError:
+                    pass
+        threading.Thread(target=accept_loop, daemon=True).start()
+
         code, d, _ = call(self.gw + "/cluster/join", "jt", {"name": "nano-1", "kind": "rpc", "mem_gb": 8,
                                                            "url": "rpc://127.0.0.1:%d" % port})
         self.assertEqual((code, d["reachable"]), (200, True), d)
@@ -265,27 +277,19 @@ class GatewayTest(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(self.chat()[1]["node"], "alpha")
         self.assertEqual(call(self.gw + "/health")[1]["healthy"], 1)
+        self.assertGreater(len(accepts), 2)                         # an idle worker is probed
         # While a pooled model is up, the worker is busy with it and must not be probed.
-        accepted = []
-        listener.settimeout(0.05)
-
-        def drain():
-            try:
-                while True:
-                    accepted.append(listener.accept()[0])
-            except OSError:
-                pass
-        drain()
         call(self.gw + "/cluster/join", "jt", {"name": "pool", "url": self.b.url, "key": "key-b"})
-        drain()
-        del accepted[:]
-        time.sleep(0.8)
-        drain()
-        self.assertEqual(accepted, [])
+        time.sleep(0.5)                                             # let a probe already under way finish
+        mark = time.time()
+        time.sleep(1.0)
+        self.assertEqual([t for t in accepts if t > mark], [])
         st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
         self.assertEqual((st["nano-1"]["healthy"], st["nano-1"]["in_use"]), (True, True))
         # Pooled model gone and the worker really down: it is probed again and marked down.
         call(self.gw + "/cluster/leave", "jt", {"name": "pool"})
+        stop.set()
+        time.sleep(0.1)
         listener.close()
         time.sleep(0.9)
         st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
