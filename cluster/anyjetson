@@ -2,7 +2,11 @@
 """anyjetson: look at this node or, on a head node, at the whole farm.
 
   sudo anyjetson status         nodes, their models and load
-  sudo anyjetson join-command   the command a new Jetson runs to join this head
+  sudo anyjetson join-command   the one line that adds another Jetson of your own to this head
+  sudo anyjetson invite NAME    give someone a contributor ID: prints the one line they run on
+                                their Jetsons, and their own API key for using the farm
+  sudo anyjetson revoke NAME    withdraw it: their key stops working, their nodes leave
+  sudo anyjetson credits        who has given and used how much
   sudo anyjetson bench [--node NAME] [--model NAME] [--tokens 128]
                                 the standard speed test, one node at a time; results are
                                 kept in /var/lib/anyjetson-run/bench.jsonl
@@ -20,11 +24,13 @@
 
 Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
 """
+import base64
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 ETC = os.environ.get("ANYJETSON_ETC", "/etc/anyjetson")
@@ -92,26 +98,99 @@ def status():
     print("Farm on port %s: %d node(s), %d healthy, %d pool worker(s), %d request(s) waiting" % (
         cfg.get("port", 8900), len(llm), sum(n["healthy"] for n in llm), len(nodes) - len(llm), st["waiting"]))
     print()
-    fmt = "%-18s %-8s %-5s %-7s %-7s %-7s %s"
-    print(fmt % ("NODE", "STATE", "BUSY", "SERVED", "FAILED", "TOK/S", "MODELS"))
+    fmt = "%-18s %-10s %-8s %-5s %-7s %-7s %-7s %s"
+    print(fmt % ("NODE", "OWNER", "STATE", "BUSY", "SERVED", "FAILED", "TOK/S", "MODELS"))
     for n in nodes:
         state = "up" if n["healthy"] else "DOWN"
         if not n["healthy"] and n["last_ok"]:
             state = "DOWN %dm" % ((time.time() - n["last_ok"]) // 60)
         if n.get("kind") == "rpc":
-            print(fmt % (n["name"][:18], "in use" if n.get("in_use") else state, "-", "-", "-", "-",
+            print(fmt % (n["name"][:18], str(n.get("owner", "-"))[:10], "in use" if n.get("in_use") else state, "-", "-", "-", "-",
                          "(pool worker, lends %s GB)" % (n.get("mem_gb") or "?")))
             continue
-        print(fmt % (n["name"][:18], state, "%d/%d" % (n["inflight"], n["slots"]), n["served"], n["failed"],
-                     n["tokens_per_second"] or "-", ", ".join(n["models"]) or "-"))
+        print(fmt % (n["name"][:18], str(n.get("owner", "-"))[:10], state, "%d/%d" % (n["inflight"], n["slots"]),
+                     n["served"], n["failed"], n["tokens_per_second"] or "-", ", ".join(n["models"]) or "-"))
+        if n.get("flags"):
+            print("  ! %s reported an impossible speed %d time(s); see the flag lines in ledger.jsonl" % (n["name"], n["flags"]))
 
 
 def join_command():
     cfg = gateway_config()
     if not cfg:
         sys.exit("This node is not a head. Install it with --role head first.")
-    print("curl -fsSL %s | sudo bash -s -- --join %s:%s --token %s" % (
-        REPO_RAW, my_address(), cfg.get("port", 8900), cfg["join_token"]))
+    print("curl -fsSL %s | sudo bash -s -- --invite %s" % (
+        REPO_RAW, invite_code(my_address(), cfg.get("port", 8900), cfg["join_token"])))
+
+
+def invite_code(host, port, token):
+    """One string that carries the head address and a join token."""
+    if str(host).startswith("<"):
+        sys.exit("Could not work out this head's network address. Is it on a network?")
+    raw = ("%s:%s:%s" % (host, port, token)).encode()
+    return "aj1." + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def head_config():
+    cfg = gateway_config()
+    if not cfg:
+        sys.exit("This node is not a head. Install it with --role head first.")
+    return cfg
+
+
+def owner_call(cfg, path, body=None):
+    try:
+        return gw(cfg, path, cfg["cluster_key"], body)
+    except urllib.error.HTTPError as e:
+        try:
+            sys.exit(json.load(e)["error"]["message"])
+        except (ValueError, KeyError, TypeError):
+            sys.exit("The gateway answered %d. It may be older than 0.6: re-run the install on the head." % e.code)
+    except OSError as e:
+        sys.exit("The gateway is not answering (%s). Try: journalctl -u anyjetson-gateway -n 40" % e)
+
+
+def invite_cmd(args):
+    if len(args) != 1:
+        sys.exit("Usage: sudo anyjetson invite NAME   (lowercase letters, digits, dash, underscore)")
+    cfg = head_config()
+    d = owner_call(cfg, "/cluster/invite", {"name": args[0].lower()})
+    addr, port = my_address(), cfg.get("port", 8900)
+    print("Contributor ID:  %s" % d["id"])
+    print()
+    print("Send them this one line. They run it on each Jetson they want to add; the head")
+    print("picks the role that suits each board and every board is credited to %s:" % d["id"])
+    print()
+    print("  curl -fsSL %s | sudo bash -s -- --invite %s" % (REPO_RAW, invite_code(addr, port, d["join_token"])))
+    print()
+    print("And this is how they use the farm from any OpenAI-compatible app:")
+    print("  Address:  http://%s:%s/v1" % (addr, port))
+    print("  API key:  %s" % d["api_key"])
+    print()
+    print("Both are secrets and belong to %s alone. To withdraw them: sudo anyjetson revoke %s" % (d["id"], d["id"]))
+    print("A board at another site must reach this head first; see docs/remote-nodes.md.")
+
+
+def revoke_cmd(args):
+    if len(args) != 1:
+        sys.exit("Usage: sudo anyjetson revoke NAME")
+    d = owner_call(head_config(), "/cluster/revoke", {"name": args[0].lower()})
+    gone = d.get("removed_nodes") or []
+    print("%s can no longer use or join the farm.%s Their history stays in the credit log." % (
+        args[0].lower(), " Removed: %s." % ", ".join(gone) if gone else ""))
+
+
+def credits_cmd():
+    d = owner_call(head_config(), "/cluster/credits")
+    fmt = "%-14s %-6s %10s %10s %10s %10s %9s"
+    print(fmt % ("CONTRIBUTOR", "NODES", "GAVE", "USED", "BALANCE", "OWN USE", "REQUESTS"))
+    for p in d["people"]:
+        name = p["id"] + (" (revoked)" if p.get("revoked") else "")
+        print(fmt % (name[:14], p["nodes"], p["earned"], p["spent"], p["balance"], p["own_use"], p["requests"]))
+    print()
+    print("One credit is one token written; a token read counts %s. GAVE is work your boards did for" % d["input_weight"])
+    print("others, USED is work others' boards did for you. Work on your own boards moves no credit.")
+    print("Nobody is refused for a low balance: when boards are busy, an owner goes first on their")
+    print("own board, then the higher balance, then whoever has waited longest.")
 
 
 def model_dir():
@@ -372,6 +451,12 @@ def main():
         status()
     elif cmd == "join-command":
         join_command()
+    elif cmd == "invite":
+        invite_cmd(sys.argv[2:])
+    elif cmd == "revoke":
+        revoke_cmd(sys.argv[2:])
+    elif cmd == "credits":
+        credits_cmd()
     elif cmd == "model":
         model_cmd(sys.argv[2:])
     elif cmd == "pool":

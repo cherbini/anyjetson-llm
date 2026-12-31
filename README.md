@@ -7,9 +7,10 @@ weights, your own hardware.
 It reads the board, JetPack, memory and disks, picks the build flags, and
 installs the largest Qwen that fits, or any GGUF model you point it at.
 
-**Status: 0.4.** Single node, farm mode, pool mode for small boards, and a job
-runner that puts the whole farm on one project. What has and has not been run
-on real hardware is listed under [Tested](#tested).
+**Status: 0.6.** Single node, farm mode, pool mode for small boards, a job
+runner that puts the whole farm on one project, and shared farms where each
+person's boards earn them credit. What has and has not been run on real
+hardware is listed under [Tested](#tested).
 
 | You have | Use | Guide |
 | --- | --- | --- |
@@ -18,6 +19,7 @@ on real hardware is listed under [Tested](#tested).
 | Jetsons at different sites | farm mode over Tailscale | [docs/remote-nodes.md](docs/remote-nodes.md) |
 | Small boards that cannot hold the model | pool mode | [docs/pool-mode.md](docs/pool-mode.md) |
 | One project for the whole farm | `anyjetson job` | [docs/jobs.md](docs/jobs.md) |
+| Friends who want to add their boards | `anyjetson invite` | [docs/swarm.md](docs/swarm.md) |
 
 ## Local by design
 
@@ -124,19 +126,38 @@ On the first Jetson:
 curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --role head
 ```
 
-It prints the farm address, the farm API key and a ready-made join command.
-On every other Jetson, run that join command:
+It prints the farm address and the farm API key. To add another Jetson of your
+own, ask the head for the line to run on it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --join HEAD:8900 --token TOKEN
+sudo anyjetson join-command
+# prints: curl -fsSL .../install.sh | sudo bash -s -- --invite aj1.XXXX
 ```
+
+The invite code carries the head's address and a join token. The board asks
+the head which role suits it, a farm node or a pool worker, and `--check`
+shows the answer and the reason before anything is installed.
 
 Then, on the head:
 
 ```bash
-sudo anyjetson status         # nodes, models, load, tokens per second
-sudo anyjetson join-command   # print the join command again
+sudo anyjetson status         # nodes, their owners, models, load, tokens per second
 ```
+
+### Sharing a farm
+
+```bash
+sudo anyjetson invite kevin   # his own join line and his own API key
+sudo anyjetson credits        # who has given and used how much
+sudo anyjetson revoke kevin   # withdraw both
+```
+
+Each person's boards are credited to them. Work a board does for someone else
+earns its owner credit, and credit decides who goes first when boards are
+busy: the owner of a board on that board, then the higher balance. Nobody is
+refused for a low balance. A request sent with `X-Anyjetson-Trust: own` stays
+on the caller's own boards or fails. The whole design, and what it does not
+protect against, is in [docs/swarm.md](docs/swarm.md).
 
 How it behaves:
 
@@ -168,7 +189,7 @@ one model on the head, which then appears at the farm address like any other.
 
 ```bash
 # on each small board
-... | sudo bash -s -- --role pool-worker --join HEAD:8900 --token TOKEN
+... | sudo bash -s -- --role pool-worker --invite aj1.XXXX
 # on the head
 sudo anyjetson pool up --model /path/to/model.gguf
 ```
@@ -235,6 +256,10 @@ Run on the reference node (AGX Xavier 32 GB, JetPack 5):
 - `anyjetson job map` with a combining step.
 - `anyjetson bench`, and draft-and-verify on Qwen4 from the command line
   ([experiments](experiments/README.md), E4 and E5).
+- Sharing: an invite, a request with the invited key, the credit table, a
+  request held to the caller's own boards, the role question through the real
+  installer, and a revoke ([experiments](experiments/README.md), E6). The
+  "friend" was a second key on the same board.
 
 One caveat on those last three: the "two units" were the node's own server and
 the pooled model, both on the one board's GPU. That exercises the software end
@@ -244,6 +269,8 @@ Run against stand-ins only (`tests/`):
 
 - The install decisions for every JetPack generation and board size.
 - Gateway routing, failover and joining with several nodes.
+- Who goes first when boards are busy, one member trying to replace another's
+  board, the credit log after a crash, and the too-fast flag.
 - The job runner's reruns on stale reads, rejected patches and failing tests.
 
 Not yet run anywhere:
@@ -252,6 +279,8 @@ Not yet run anywhere:
 - The `--role pool-worker` install.
 - Any Orin or Thor, and JetPack 6 or 7.
 - Two or more separate boards in a farm or a pool, and a join over Tailscale.
+- A second person's real board in a shared farm, and the head choosing
+  pool worker for a real small board.
 
 If you run one of these, please open an issue with the `--check` output and
 what happened.
@@ -296,6 +325,14 @@ from a working AGX Xavier 32 GB that serves Qwen4-35B-A3B day to day.
 The experiment log, and several roadmap ideas, follow the example of
 [quake3-model](https://github.com/bigattichouse/quake3-model) by bigattichouse.
 No code from it is used here.
+
+Shared farms borrow ideas, and no code, from three projects that got there
+first: [Mesh LLM](https://github.com/Mesh-LLM/mesh-llm) (requests that state
+how far they may travel, owner-first hardware),
+[AI Horde](https://github.com/Haidra-Org/AI-Horde) (contribution that buys
+priority, credit as an append-only log) and
+[Petals](https://github.com/bigscience-workshop/petals) (the BitTorrent
+framing). [docs/swarm.md](docs/swarm.md) says which idea came from where.
 
 ## Tests
 

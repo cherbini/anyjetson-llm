@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="0.4.0"
+VERSION="0.6.0"
 REPO_URL="https://github.com/cherbini/anyjetson-llm"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 # The commit the XavierNX-LLM patches apply to. Every node of a cluster must run
@@ -46,6 +46,9 @@ SKIP_MODEL=0
 PURGE=0
 POWER_PENDING=0
 ROLE="single"           # single | head | pool-worker
+ROLE_SET=0              # 1 when --role was given; otherwise a joining board asks the head
+ROLE_WHY=""
+INVITE=""               # one code that carries the head address and a join token
 TS_AUTHKEY=""
 RPC_PORT=50052
 JOIN=""                 # head address[:port] to join
@@ -92,7 +95,9 @@ Any open GGUF model in place of the built-in Qwen (run again to add another):
 
 Farm mode (many Jetsons behind one address):
   --role head           Also run the farm gateway on this Jetson and print the join command.
-  --join HOST[:PORT]    Install, then join the farm whose head is at HOST. Needs --token.
+  --invite CODE         Join a farm with the one code its owner sent you (from: anyjetson invite NAME).
+                        The head picks the role that suits this board and says why; --role overrides it.
+  --join HOST[:PORT]    The long form of --invite: the head address. Needs --token.
   --token TOKEN         The join token the head printed.
   --gateway-port N      Port for the gateway on a head (default 8900).
   --name NAME           This node's name in the farm (default: the hostname).
@@ -135,7 +140,8 @@ while [[ $# -gt 0 ]]; do
     --build-only) MODE="build" ;;
     --uninstall) MODE="uninstall" ;;
     --purge) PURGE=1 ;;
-    --role) ROLE="${2:?--role needs head or single}"; shift ;;
+    --role) ROLE="${2:?--role needs head or single}"; ROLE_SET=1; shift ;;
+    --invite) INVITE="${2:?--invite needs the code}"; shift ;;
     --join) JOIN="${2:?--join needs the head address}"; shift ;;
     --token) TOKEN="${2:?--token needs the join token}"; shift ;;
     --gateway-port) GW_PORT="${2:?--gateway-port needs a number}"; shift ;;
@@ -150,6 +156,19 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+# An invite code is "aj1." then base64url of host:port:token.
+if [[ -n "$INVITE" ]]; then
+  [[ -z "$JOIN$TOKEN" ]] || { echo "Use --invite, or --join with --token, not both." >&2; exit 2; }
+  [[ "$INVITE" == aj1.* ]] || { echo "That does not look like an invite code (it starts with aj1.)." >&2; exit 2; }
+  inv_body="$(printf '%s' "${INVITE#aj1.}" | tr '_-' '/+')"
+  while (( ${#inv_body} % 4 )); do inv_body+="="; done
+  inv_raw="$(printf '%s' "$inv_body" | base64 -d 2>/dev/null || true)"
+  if [[ "$inv_raw" =~ ^([A-Za-z0-9.-]+):([0-9]+):([A-Za-z0-9_-]+)$ ]]; then
+    JOIN="${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"; TOKEN="${BASH_REMATCH[3]}"
+  else
+    echo "The invite code is damaged. Copy the whole line again, or ask for a new one." >&2; exit 2
+  fi
+fi
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port must be a number" >&2; exit 2; }
 [[ "$GW_PORT" =~ ^[0-9]+$ ]] || { echo "--gateway-port must be a number" >&2; exit 2; }
 case "$ROLE" in single|head|pool-worker) ;; *) echo "--role must be head, pool-worker or single" >&2; exit 2 ;; esac
@@ -575,7 +594,8 @@ report() {
     row "Serve on" "port $PORT, with an API key"
     if [[ "$ROLE" == "pool-worker" ]]; then row "Pool" "RPC worker on port $RPC_PORT for the head at $JOIN; no model of its own"
     elif [[ "$ROLE" == "head" ]]; then row "Farm" "head: gateway on port $GW_PORT"
-    elif [[ -n "$JOIN" ]]; then row "Farm" "joins the head at $JOIN"; fi
+    elif [[ -n "$JOIN" ]]; then row "Farm" "joins the head at $JOIN and answers requests with its own model"; fi
+    [[ -n "$ROLE_WHY" ]] && row "Why this role" "$ROLE_WHY"
     row "Tegra guard" "$( (( USE_GUARD )) && printf 'on (page-cache workaround for JetPack 5)' || printf 'off')"
   fi
   say
@@ -1066,6 +1086,38 @@ UNIT
   say "gateway is up and sees this node's model server"
 }
 
+# A joining board asks the head which role suits it: a farm node that answers
+# requests with its own model, or a pool worker that lends its memory to a
+# bigger model on the head. The head answers with the role and one line of why.
+choose_role() {
+  [[ -n "$JOIN" && "$ROLE_SET" == 0 ]] || return 0
+  in_test && return 0
+  if [[ -n "$TS_AUTHKEY" ]]; then
+    ROLE_WHY="it joins over Tailscale, and pooling needs a wired switch beside the head"; return 0
+  fi
+  detect_memory
+  local head_host="${JOIN%%:*}" hp=8900 hip dev wired=false ans
+  [[ "$JOIN" == *:* ]] && hp="${JOIN##*:}"
+  hip="$(getent ahostsv4 "$head_host" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  dev="$(ip -4 route get "${hip:-$head_host}" 2>/dev/null | sed -n 's/.* dev \([^ ]\+\).*/\1/p' | head -1 || true)"
+  if [[ -n "$dev" && "$dev" != tailscale* && "$dev" != wl* && ! -d "/sys/class/net/$dev/wireless" ]]; then wired=true; fi
+  ans="$(A_URL="http://${hip:-$head_host}:$hp/cluster/advise" A_TOKEN="$TOKEN" A_MEM="$MEM_GB" A_WIRED="$wired" python3 - 2>/dev/null <<'PY'
+import json, os, urllib.request
+req = urllib.request.Request(os.environ["A_URL"],
+    data=json.dumps({"mem_gb": int(os.environ["A_MEM"] or 0), "wired": os.environ["A_WIRED"] == "true"}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["A_TOKEN"]})
+with urllib.request.urlopen(req, timeout=15) as r:
+    d = json.load(r)
+print("%s|%s" % (d["role"], d["reason"]))
+PY
+)" || ans=""
+  case "${ans%%|*}" in
+    pool-worker) ROLE="pool-worker"; ROLE_WHY="${ans#*|}" ;;
+    farm) ROLE_WHY="${ans#*|}" ;;
+    *) ROLE_WHY="the head did not answer the role question, so this board joins as an ordinary farm node" ;;
+  esac
+}
+
 # Works out the head's address and which of this Jetson's addresses faces it.
 resolve_head() {
   local head_host="${JOIN%%:*}"
@@ -1203,16 +1255,16 @@ EOF
 }
 
 farm_summary() {
-  local ip="$1" key token
+  local ip="$1" key
   key="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cluster_key"])' "$ETC/gateway.json")"
-  token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["join_token"])' "$ETC/gateway.json")"
   say
   say "Farm address:  http://$ip:$GW_PORT/v1   (OpenAI-compatible; use this one, not a node's)"
   say "Farm API key:  $key"
   say "Farm status:   sudo anyjetson status"
   say
-  say "To add a Jetson to this farm, run on it:"
-  say "  curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --join $ip:$GW_PORT --token $token"
+  say "To add another Jetson of your own:      sudo anyjetson join-command"
+  say "To invite someone else and their boards: sudo anyjetson invite THEIR-NAME"
+  say "Who has given and used what:            sudo anyjetson credits"
 }
 
 # --role head --adopt-existing: this Jetson already serves a model and must not
@@ -1304,6 +1356,7 @@ do_install() {
 }
 
 main() {
+  case "$MODE" in check|install) [[ -n "$ADOPT_URL" ]] || choose_role ;; esac
   case "$MODE" in
     check) detect_all; report ;;
     uninstall) do_uninstall ;;

@@ -60,6 +60,57 @@ where it shows.
 - **Head state backup.** Short of a standby: a command that saves and restores
   the head's state, so a replacement head can be brought up by hand.
 
+## A Jetson swarm
+
+Shared farms are built: contributor IDs, invites, a credit log, owner-first
+priority and requests that stay on your own boards
+([swarm.md](swarm.md)). That is enough for people who know each other. These
+are the steps from there towards boards that belong to people who do not, in
+the order they would be needed. Most of the lessons come from
+[Mesh LLM](https://github.com/Mesh-LLM/mesh-llm),
+[AI Horde](https://github.com/Haidra-Org/AI-Horde) and
+[Petals](https://github.com/bigscience-workshop/petals).
+
+- **Models passed board to board.** A new board downloads up to 31 GB from
+  Hugging Face. Any board in the farm that already has the file could serve it
+  instead, checked against the pinned checksum. This needs no trust at all and
+  is the one thing BitTorrent does that carries over unchanged.
+- **Name a model by its bytes.** A node reports the SHA-256 of the GGUF it
+  serves, and the farm treats two nodes as having the same model only when the
+  hashes match. Today a model is whatever a node says its name is. From Mesh
+  LLM.
+- **Credit for pool workers.** A pool worker lends memory and earns nothing
+  yet. Share a pooled model's credit among the boards that hold it, by the
+  memory each lends.
+- **Spot checks.** Rerun a sample of each outside node's answers on another
+  board and compare. Mesh LLM signs a receipt for every turn and has peers
+  audit them; that is the design to study. Token counts used for credit would
+  be checked the same way.
+- **Escrow for newcomers.** Hold a new contributor's earned credit until they
+  have done a set amount of checked work over a set number of days. From AI
+  Horde, which needed it.
+- **A front-door filter and a house policy.** Whoever serves strangers is
+  generating whatever arrives. AI Horde filters prompts on the server; a public
+  farm would need the same, and node owners would need a say in what their
+  board will serve.
+- **Boards that dial out.** A stranger cannot be put on a private Tailscale
+  network. Nodes would hold an outbound connection to a meeting point instead.
+  Mesh LLM does this with iroh.
+- **A head that only introduces.** Today every request passes through the
+  head, so its owner can read all of them and the farm stops when it does. The
+  head should match a caller to a board and step aside.
+- **A wider trust level.** `X-Anyjetson-Trust` knows `own` and `known`. A third
+  level, for boards nobody vouches for, comes only after the items above.
+- **A bridge to Mesh LLM.** Mesh LLM is a larger system of the same kind, and
+  its release does not start on JetPack 5 (experiment E7). A farm speaks the
+  same OpenAI-style API, so a Mesh LLM node on a newer machine could offer a
+  Jetson farm's models to a mesh. Not yet checked that Mesh LLM can front an
+  outside server.
+
+What stays out of reach whatever is built: a prompt sent to someone else's
+board can be read by that board's owner. Only hardware enclaves change that,
+and Jetsons do not have them.
+
 ## Trust
 
 - **Spot-check outside nodes.** For a job that runs partly on someone else's
@@ -67,8 +118,9 @@ where it shows.
   can already pin a request to a node (`X-Anyjetson-Node`), which is the piece
   this needs. Outputs from different GPU generations will not always match token
   for token, so the comparison has to tolerate small differences.
-- **Keep-at-home models.** A way to mark a model as served only by your own
-  nodes, so sensitive work never reaches a friend's board.
+- **Keep-at-home models.** Per request this is built: `X-Anyjetson-Trust: own`.
+  Still to do: marking a model so that every request for it stays home without
+  the caller having to ask.
 - **Node keys that rotate.** Today the head keeps a copy of each node's API key
   from the moment it joined.
 

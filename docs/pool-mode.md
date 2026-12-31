@@ -33,12 +33,14 @@ on the same switch.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- \
-  --role pool-worker --join HEAD_IP:8900 --token TOKEN
+  --role pool-worker --invite aj1.XXXX
 ```
 
 This builds llama.cpp and starts only its RPC worker
 (`anyjetson-rpc.service`, port 50052). It downloads no model. `sudo anyjetson
-join-command` on the head prints the address and token to use.
+join-command` on the head prints the invite code. Leave `--role` out and the
+head picks the role itself: a wired board under 6 GB beside the head becomes a
+pool worker ([swarm.md](swarm.md)).
 
 **On the head:**
 

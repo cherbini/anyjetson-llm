@@ -129,3 +129,48 @@ reference node's own production server, which is a different llama.cpp build
 **Result:** the baseline every later node and setting should be compared with.
 The two builds agree closely with the switch off (15.4 here, 15.7 in E2 for the
 coder model; 16.6 here, 16.4 in E2 for Qwen4).
+
+## E6. A shared farm on one board
+
+2026-12-30. Gateway 0.6.0 on the reference node, in front of its production
+server. A contributor `testfriend` was invited and given no board, so the
+"friend" is a second API key on the same Jetson. Model: Qwen2.5-Coder-7B,
+40 tokens at most per request.
+
+| Step | Result |
+| --- | --- |
+| Friend's key, one request | 200, served by `nvidia-desktop` (owner `owner`); 33 tokens read, 19 written |
+| Owner's key, one request | 200; 7 new tokens read (26 cached), 15 written |
+| Credit table | owner gave 25.6, own use 16.4; friend used 25.6, balance -25.6 |
+| Friend's key with `X-Anyjetson-Trust: own` | 503 `no_own_node`, in 3 ms, nothing sent to the board |
+| Real installer, `--check --invite CODE` | "farm node: it reaches the head over Tailscale" |
+| Revoke, then the friend's key | 401 |
+
+**Result:** the arithmetic matches the rule (19 + 33 x 0.2 = 25.6;
+15 + 7 x 0.2 = 16.4). The gateway's own test suite passed on the board's
+Python 3.8.10 (26 tests).
+
+**Limits:** one board and one model. No second person, no second board, no
+contention, so the priority order was only exercised by the stand-in tests.
+The role question was asked from the head itself, so only the Tailscale answer
+was seen on hardware. The test entries were removed from the credit log
+afterwards.
+
+## E7. Does Mesh LLM run on a JetPack 5 board?
+
+2026-12-30. [Mesh LLM](https://github.com/Mesh-LLM/mesh-llm) v0.81.0,
+`mesh-llm-aarch64-unknown-linux-gnu.tar.gz` from its GitHub release, unpacked
+into a trial folder on the reference node. Only `mesh-llm --version` was run:
+no setup, no service, no mesh joined.
+
+**Result: it does not start.** The program needs glibc 2.39 and its bundled
+engine library needs 2.38; JetPack 5 (Ubuntu 20.04) has 2.31. Its Linux
+aarch64 GPU builds are for CUDA 12 and 13; JetPack 5 has CUDA 11.4. The plain
+aarch64 archive carries a CPU-only engine.
+
+**Read across, not tested:** JetPack 6 is Ubuntu 22.04 with glibc 2.35, which
+is also below the requirement.
+
+**Not tried:** building it from source on the board, running it in a
+container, or putting a Mesh LLM node on another machine in front of a farm.
+The trial folder was removed afterwards.

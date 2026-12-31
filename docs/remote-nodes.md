@@ -12,14 +12,16 @@ Remote nodes are **farm nodes only**. Pool mode needs a wired switch.
    Make it single-use, give it a short expiry, and give it a tag such as
    `tag:aj-node` so the node is owned by the tailnet and not by a person.
 2. Add access rules so that node can reach the farm and nothing else (below).
-3. On the head, run `sudo anyjetson join-command` and send the friend that
-   command plus the auth key.
+3. On the head, run `sudo anyjetson invite THEIR-NAME` and send the friend the
+   line it prints plus the auth key. The invite gives them their own
+   contributor ID, so their board is credited to them
+   ([swarm.md](swarm.md)).
 
 ## What the friend runs
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- \
-  --tailscale-authkey tskey-auth-XXXX --join HEAD_TAILSCALE_IP:8900 --token TOKEN
+  --tailscale-authkey tskey-auth-XXXX --invite aj1.XXXX
 ```
 
 The installer installs Tailscale if it is missing, connects with the key, then
