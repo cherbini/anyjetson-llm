@@ -117,6 +117,13 @@ expect orin32 "ollama Ollama" "large tier" "Result: READY WITH --wipe"
 EXTRA_ARGS="--model small" expect orin32 "small tier"
 EXTRA_ARGS="--skip-model" expect orin32 "none (--skip-model)"
 
+# 11. One invite code carries the head address and the join token.
+EXTRA_ARGS="--invite aj1.MTkyLjE2OC4xLjUwOjg5MDA6dG9rX2VuLTEyMw" expect orin32 "joins the head at 192.168.1.50:8900"
+bad="$(ANYJETSON_TEST_ROOT="$TMP/orin32" bash ./install.sh --check --invite aj1.not-a-code 2>&1 || true)"
+if grep -q "invite code is damaged" <<<"$bad"; then echo "ok   damaged invite refused"; pass=$((pass+1)); else echo "FAIL damaged invite: $bad"; fail=$((fail+1)); fi
+both="$(ANYJETSON_TEST_ROOT="$TMP/orin32" bash ./install.sh --check --invite aj1.MTkyLjE2OC4xLjUwOjg5MDA6dG9rX2VuLTEyMw --join 10.0.0.1 --token x 2>&1 || true)"
+if grep -q "not both" <<<"$both"; then echo "ok   invite and join together refused"; pass=$((pass+1)); else echo "FAIL invite+join: $both"; fail=$((fail+1)); fi
+
 echo
 echo "$pass passed, $fail failed"
 (( fail == 0 ))
