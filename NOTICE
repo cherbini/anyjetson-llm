@@ -1,0 +1,22 @@
+anyjetson-llm
+Copyright 2026 John Cherbini
+
+This product includes software developed by others:
+
+XavierNX-LLM
+  https://github.com/Ar-Ray-code/XavierNX-LLM
+  Copyright Ar-Ray-code. Licensed under the Apache License, Version 2.0.
+  The files in patches/xaviernx-llm/ are copied unmodified from that project
+  (commit 59ab491ea77c406a2c97eaae78033da25271b48a). Its node-tuning notes
+  (compile job limits on 8 GB boards, the Qwen4 lazy-load flags over RPC) also
+  informed install.sh.
+
+anyjetson-llm downloads and builds, but does not redistribute:
+
+llama.cpp
+  https://github.com/ggml-org/llama.cpp
+  Copyright the ggml authors. MIT License.
+
+Qwen models
+  https://huggingface.co/Qwen, quantized files from https://huggingface.co/unsloth
+  Apache License 2.0. Downloaded from Hugging Face at install time.

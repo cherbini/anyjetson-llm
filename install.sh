@@ -1,0 +1,801 @@
+#!/usr/bin/env bash
+# anyjetson-llm: turn-key Qwen on any NVIDIA Jetson, on native llama.cpp.
+#
+#   curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | bash -s -- --check
+#
+# Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
+# The llama.cpp patches under patches/xaviernx-llm/ are by Ar-Ray-code
+# (https://github.com/Ar-Ray-code/XavierNX-LLM, Apache-2.0). See NOTICE.
+
+set -euo pipefail
+
+VERSION="0.1.0"
+REPO_URL="https://github.com/cherbini/anyjetson-llm"
+LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
+# The commit the XavierNX-LLM patches apply to. Every node of a cluster must run
+# the same commit, so this is pinned here and nowhere else.
+LLAMA_COMMIT="59b716523f1ba73be12a9f0f51eb4c072b7fa523"
+CMAKE_FALLBACK_VERSION="3.31.10"
+
+PREFIX="/opt/anyjetson"
+ETC="/etc/anyjetson"
+SVC_USER="anyjetson"
+UNIT_SERVER="anyjetson-llama.service"
+UNIT_GUARD="anyjetson-cache-guard.service"
+
+# Test hook: tests/run.sh points this at a fixture tree. Never set it on a real node.
+R="${ANYJETSON_TEST_ROOT:-}"
+in_test() { [[ -n "$R" ]]; }
+
+# ---- options -------------------------------------------------------------------------
+MODE="install"          # install | check | uninstall
+WIPE=0
+CONFIRM_WIPE=""
+DATA_DIR=""
+PORT=8090
+MODEL_OVERRIDE=""
+JOBS=""
+CACHE_GUARD="auto"      # auto | on | off
+SKIP_MODEL=0
+PURGE=0
+
+usage() {
+  cat <<EOF
+anyjetson-llm $VERSION
+
+Usage: install.sh [options]
+
+  --check               Change nothing. Print what was detected and what an install would do.
+  --wipe                Allow the install on a Jetson that already runs a local model server.
+                        Lists what will be stopped or removed and asks for the hostname.
+  --confirm-wipe NAME   Non-interactive form of that confirmation (NAME must be the hostname).
+  --data-dir DIR        Where llama.cpp and the models go (default: the disk with the most room).
+  --model TIER          Force a model tier: xl | large | medium | small | tiny.
+  --port N              Port for the model server (default 8090).
+  --jobs N              Parallel compile jobs (default: chosen from the node's memory).
+  --cache-guard MODE    auto | on | off. The Tegra page-cache workaround (default auto: on for JetPack 5).
+  --skip-model          Install everything but do not download a model.
+  --uninstall           Stop and remove the services and $PREFIX. Add --purge to delete the models too.
+  -h, --help            This text.
+
+Not in this version yet: --role head, --join (farm and pool mode).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) MODE="check" ;;
+    --wipe) WIPE=1 ;;
+    --confirm-wipe) CONFIRM_WIPE="${2:?--confirm-wipe needs the hostname}"; WIPE=1; shift ;;
+    --data-dir) DATA_DIR="${2:?--data-dir needs a path}"; shift ;;
+    --model) MODEL_OVERRIDE="${2:?--model needs a tier}"; shift ;;
+    --port) PORT="${2:?--port needs a number}"; shift ;;
+    --jobs) JOBS="${2:?--jobs needs a number}"; shift ;;
+    --cache-guard) CACHE_GUARD="${2:?--cache-guard needs auto, on or off}"; shift ;;
+    --skip-model) SKIP_MODEL=1 ;;
+    --uninstall) MODE="uninstall" ;;
+    --purge) PURGE=1 ;;
+    --role|--join|--token)
+      echo "anyjetson-llm $VERSION installs a single node. Farm and pool mode (--role, --join) come in the next version." >&2
+      exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+[[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port must be a number" >&2; exit 2; }
+case "$CACHE_GUARD" in auto|on|off) ;; *) echo "--cache-guard must be auto, on or off" >&2; exit 2 ;; esac
+
+# ---- small helpers -------------------------------------------------------------------
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+row()  { printf '  %-18s %s\n' "$1" "$2"; }
+gb()   { awk -v b="$1" 'BEGIN{printf "%.1f", b/1e9}'; }
+ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" == "$2" ]]; }
+
+# ---- detection (reads only) ----------------------------------------------------------
+detect_board() {
+  BOARD_MODEL=""
+  local compat=""
+  [[ -r "$R/proc/device-tree/model" ]] && BOARD_MODEL="$(tr -d '\0' < "$R/proc/device-tree/model")"
+  [[ -r "$R/proc/device-tree/compatible" ]] && compat="$(tr '\0' ' ' < "$R/proc/device-tree/compatible")"
+  CUDA_ARCH=""
+  case "$compat" in
+    *tegra264*) SOC="tegra264"; SOC_NAME="Thor" ;;
+    *tegra234*) SOC="tegra234"; SOC_NAME="Orin";         CUDA_ARCH=87 ;;
+    *tegra194*) SOC="tegra194"; SOC_NAME="Xavier";       CUDA_ARCH=72 ;;
+    *tegra186*) SOC="tegra186"; SOC_NAME="TX2";          CUDA_ARCH=62 ;;
+    *tegra210*) SOC="tegra210"; SOC_NAME="Nano / TX1";   CUDA_ARCH=53 ;;
+    *)          SOC="unknown";  SOC_NAME="unknown" ;;
+  esac
+  if in_test; then ARCH="${ANYJETSON_FAKE_ARCH:-aarch64}"; else ARCH="$(uname -m)"; fi
+}
+
+detect_l4t() {
+  L4T_MAJOR=""; L4T_REV=""
+  local line=""
+  if [[ -r "$R/etc/nv_tegra_release" ]]; then
+    line="$(head -1 "$R/etc/nv_tegra_release")"
+    L4T_MAJOR="$(sed -n 's/^# R\([0-9]\+\) .*/\1/p' <<<"$line")"
+    L4T_REV="$(sed -n 's/.*REVISION: \([0-9.]\+\).*/\1/p' <<<"$line")"
+  fi
+  if [[ -z "$L4T_MAJOR" ]] && ! in_test && have dpkg-query; then
+    local v
+    v="$(dpkg-query -W -f='${Version}' nvidia-l4t-core 2>/dev/null || true)"
+    if [[ "$v" =~ ^([0-9]+)\.([0-9]+(\.[0-9]+)?) ]]; then
+      L4T_MAJOR="${BASH_REMATCH[1]}"; L4T_REV="${BASH_REMATCH[2]}"
+    fi
+  fi
+  JETPACK=""
+  if [[ -n "$L4T_MAJOR" ]]; then
+    if   (( L4T_MAJOR <= 32 )); then JETPACK=4
+    elif (( L4T_MAJOR <= 35 )); then JETPACK=5
+    elif (( L4T_MAJOR <= 37 )); then JETPACK=6
+    elif (( L4T_MAJOR <= 39 )); then JETPACK=7
+    else JETPACK="newer"; fi
+  fi
+  OS_NAME="$( ( . "$R/etc/os-release" 2>/dev/null && printf '%s' "${PRETTY_NAME:-}" ) || true)"
+  IS_JETSON=0
+  [[ -n "$L4T_MAJOR" || "$SOC" != "unknown" ]] && IS_JETSON=1
+  return 0
+}
+
+detect_memory() {
+  MEM_KB="$(awk '/^MemTotal:/{print $2}' "$R/proc/meminfo" 2>/dev/null || echo 0)"
+  MEM_GB="$(awk -v k="$MEM_KB" 'BEGIN{printf "%.0f", k/1048576}')"
+}
+
+detect_cuda() {
+  CUDA_DIR=""; CUDA_VER=""; CUDA_SOURCE="none"; HAVE_NVCC=0
+  local d best=""
+  for d in "$R"/usr/local/cuda-[0-9]*.[0-9]*; do
+    [[ -d "$d" ]] || continue
+    best="$(printf '%s\n%s\n' "$best" "${d##*/cuda-}" | sort -V | tail -1)"
+  done
+  if [[ -n "$best" ]]; then
+    CUDA_VER="$best"; CUDA_DIR="/usr/local/cuda-$best"; CUDA_SOURCE="installed"
+    [[ -x "$R$CUDA_DIR/bin/nvcc" ]] && HAVE_NVCC=1
+  else
+    local avail=""
+    if in_test; then
+      avail="${ANYJETSON_FAKE_APT_CUDA:-}"
+    elif have apt-cache; then
+      avail="$(apt-cache search --names-only '^cuda-nvcc-[0-9]+-[0-9]+$' 2>/dev/null \
+               | sed -n 's/^cuda-nvcc-\([0-9]\+\)-\([0-9]\+\) .*/\1.\2/p' | sort -V | tail -1 || true)"
+    fi
+    if [[ -n "$avail" ]]; then CUDA_VER="$avail"; CUDA_DIR="/usr/local/cuda-$avail"; CUDA_SOURCE="apt"; fi
+  fi
+  CUDA_PKG="${CUDA_VER//./-}"
+}
+
+# Lines of "mountpoint fstype available_kb".
+list_mounts() {
+  if in_test; then printf '%s\n' "${ANYJETSON_FAKE_DF:-}"; return; fi
+  df -PT -k 2>/dev/null | awk 'NR>1 && NF==7 {print $7, $2, $5}'
+}
+
+mount_is_readonly() {
+  in_test && return 1
+  [[ "$(findmnt -no OPTIONS "$1" 2>/dev/null)" =~ (^|,)ro(,|$) ]]
+}
+
+# Picks the local Linux filesystem with the most free space. Removable and
+# foreign-format drives (exFAT, NTFS) are skipped: models need a real filesystem.
+detect_storage() {
+  DATA_MOUNT=""; DATA_AVAIL_KB=0
+  local m t a
+  if [[ -n "$DATA_DIR" ]]; then
+    local probe="$DATA_DIR"
+    while [[ ! -d "$probe" && "$probe" != "/" ]]; do probe="$(dirname "$probe")"; done
+    if in_test; then
+      DATA_AVAIL_KB="${ANYJETSON_FAKE_DATA_KB:-0}"
+    else
+      DATA_AVAIL_KB="$(df -Pk "$probe" 2>/dev/null | awk 'NR==2{print $4}' || true)"
+    fi
+    DATA_MOUNT="$probe"; DATA_AVAIL_KB="${DATA_AVAIL_KB:-0}"
+    return 0
+  fi
+  while read -r m t a; do
+    [[ -n "${m:-}" ]] || continue
+    case "$t" in ext4|xfs|btrfs|f2fs) ;; *) continue ;; esac
+    case "$m" in /boot*|/snap*|/run*|/var/lib/docker*|/media*|/proc*|/sys*|/dev*) continue ;; esac
+    mount_is_readonly "$m" && continue
+    if (( a > DATA_AVAIL_KB )); then DATA_AVAIL_KB="$a"; DATA_MOUNT="$m"; fi
+  done < <(list_mounts)
+  if [[ "$DATA_MOUNT" == "/" ]]; then DATA_DIR="/var/lib/anyjetson"
+  elif [[ -n "$DATA_MOUNT" ]]; then DATA_DIR="$DATA_MOUNT/anyjetson"; fi
+  return 0
+}
+
+detect_power() {
+  POWER_MODE="not read"
+  in_test && { POWER_MODE="${ANYJETSON_FAKE_POWER:-not read}"; return 0; }
+  if have nvpmodel && [[ $EUID -eq 0 ]]; then
+    POWER_MODE="$(nvpmodel -q 2>/dev/null | sed -n 's/^NV Power Mode: //p' | head -1 || true)"
+    [[ -n "$POWER_MODE" ]] || POWER_MODE="not read"
+  elif have nvpmodel; then
+    POWER_MODE="not read (needs root)"
+  fi
+  return 0
+}
+
+detect_network() {
+  NET_IP=""; HAVE_TAILSCALE=0; TS_IP=""
+  in_test && return 0
+  have ip && NET_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1 || true)"
+  if have tailscale; then
+    HAVE_TAILSCALE=1
+    TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+  fi
+  return 0
+}
+
+# What already on this Jetson would collide with the install.
+# Each entry: "kind|name|what --wipe does".
+detect_conflicts() {
+  CONFLICTS=()
+  local f name
+  for f in "$R"/etc/systemd/system/*.service; do
+    [[ -f "$f" ]] || continue
+    name="$(basename "$f")"
+    [[ "$name" == anyjetson-* ]] && continue
+    grep -qE '^ExecStart=.*(llama-server|rpc-server|ollama)' "$f" 2>/dev/null || continue
+    if ! in_test; then
+      systemctl is-active --quiet "$name" 2>/dev/null || systemctl is-enabled --quiet "$name" 2>/dev/null || continue
+    fi
+    CONFLICTS+=("service|$name|stop and disable it (its files stay)")
+  done
+  if [[ -x "$R/usr/local/bin/ollama" || -x "$R/usr/bin/ollama" ]]; then
+    CONFLICTS+=("ollama|Ollama|remove the program and its model store in /usr/share/ollama")
+  fi
+  local busy=""
+  if in_test; then
+    busy="${ANYJETSON_FAKE_PORT_BUSY:-}"
+  elif have ss; then
+    busy="$(ss -ltnH "sport = :$PORT" 2>/dev/null | head -1 || true)"
+    # Our own server holding the port is a re-install, not a conflict.
+    if [[ -n "$busy" ]] && systemctl is-active --quiet "$UNIT_SERVER" 2>/dev/null; then busy=""; fi
+  fi
+  [[ -n "$busy" ]] && CONFLICTS+=("port|$PORT|must be free once the services above are stopped")
+  return 0
+}
+
+# ---- model table ---------------------------------------------------------------------
+# Tier is chosen from the memory the board reports (a 32 GB board reports ~30).
+# File entries: "url|sha256|bytes|filename". Qwen4 is pinned to one Hugging Face
+# revision because its quantized files have been re-uploaded since release.
+HF_Q4="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"
+Q4_TABLE="$HF_Q4/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf|419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4|11520258240|Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
+Q4_MMPROJ="$HF_Q4/mmproj-F16.gguf|3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6|899283200|mmproj-F16.gguf"
+
+model_plan() {
+  local tier="$MODEL_OVERRIDE"
+  if [[ -z "$tier" ]]; then
+    if   (( MEM_GB >= 56 )); then tier="xl"
+    elif (( MEM_GB >= 28 )); then tier="large"
+    elif (( MEM_GB >= 12 )); then tier="medium"
+    elif (( MEM_GB >= 6  )); then tier="small"
+    else tier="tiny"; fi
+  fi
+  MODEL_TIER="$tier"; MODEL_FILES=(); MODEL_MMPROJ=""; MODEL_LAZY=0; MODEL_NOTE=""
+  case "$tier" in
+    xl)
+      MODEL_ID="qwen4-35b-a3b"; MODEL_LABEL="Qwen4-35B-A3B, UD-Q4_K_XL, with vision"; MODEL_CTX=32768
+      MODEL_FILES=(
+        "$HF_Q4/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf|a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce|25096552544|Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        "${Q4_TABLE//UD-Q3_K_XL/UD-Q4_K_XL}" "$Q4_MMPROJ")
+      MODEL_MAIN="Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"; MODEL_MMPROJ="mmproj-F16.gguf"; MODEL_LAZY=1
+      MODEL_NOTE="not yet run by this project on a 64 GB board" ;;
+    large)
+      MODEL_ID="qwen4-35b-a3b"; MODEL_LABEL="Qwen4-35B-A3B, UD-Q3_K_XL, with vision"; MODEL_CTX=16384
+      MODEL_FILES=(
+        "$HF_Q4/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf|00a6fed8ad4548162940ba7e112ab9150f416fd452da5b78394bfc043aa9b5be|19360743520|Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"
+        "$Q4_TABLE" "$Q4_MMPROJ")
+      MODEL_MAIN="Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf"; MODEL_MMPROJ="mmproj-F16.gguf"; MODEL_LAZY=1
+      MODEL_NOTE="the reference node's model (about 16 tokens/second on an AGX Xavier 32 GB)" ;;
+    medium)
+      MODEL_ID="qwen2.5-coder-7b"; MODEL_LABEL="Qwen2.5-Coder-7B-Instruct, Q4_K_M"; MODEL_CTX=16384
+      MODEL_FILES=("https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf|509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c|4683073536|qwen2.5-coder-7b-instruct-q4_k_m.gguf")
+      MODEL_MAIN="qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+      MODEL_NOTE="Qwen4-35B does not fit this board alone; it can join a pool for it later" ;;
+    small)
+      MODEL_ID="qwen3-4b"; MODEL_LABEL="Qwen3-4B, Q4_K_M"; MODEL_CTX=8192
+      MODEL_FILES=("https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf|7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5|2497280256|Qwen3-4B-Q4_K_M.gguf")
+      MODEL_MAIN="Qwen3-4B-Q4_K_M.gguf"
+      MODEL_NOTE="Qwen4-35B does not fit this board alone; it can join a pool for it later" ;;
+    tiny)
+      MODEL_ID="qwen3-1.7b"; MODEL_LABEL="Qwen3-1.7B, Q8_0"; MODEL_CTX=4096
+      MODEL_FILES=("https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q8_0.gguf|061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a|1834426016|Qwen3-1.7B-Q8_0.gguf")
+      MODEL_MAIN="Qwen3-1.7B-Q8_0.gguf"
+      MODEL_NOTE="smallest Qwen; meant for 4 GB boards" ;;
+    *) die "Unknown model tier '$tier' (use xl, large, medium, small or tiny)." ;;
+  esac
+  MODEL_BYTES=0
+  local e b
+  for e in "${MODEL_FILES[@]}"; do IFS='|' read -r _ _ b _ <<<"$e"; MODEL_BYTES=$(( MODEL_BYTES + b )); done
+  (( SKIP_MODEL )) && MODEL_BYTES=0
+  return 0
+}
+
+# ---- verdict -------------------------------------------------------------------------
+# SUPPORT: proven | untested | unsupported.  BLOCKERS: reasons an install cannot start.
+assess() {
+  BLOCKERS=(); SUPPORT="untested"; SUPPORT_WHY=""
+  if (( ! IS_JETSON )); then
+    SUPPORT="unsupported"; BLOCKERS+=("This is not an NVIDIA Jetson (no L4T release file and no Tegra chip found).")
+  elif [[ "$ARCH" != "aarch64" ]]; then
+    SUPPORT="unsupported"; BLOCKERS+=("Unexpected CPU architecture: $ARCH.")
+  elif [[ "$JETPACK" == "4" ]]; then
+    SUPPORT="unsupported"
+    BLOCKERS+=("JetPack 4 (L4T $L4T_MAJOR, CUDA 10.2, GCC 7) cannot build the pinned llama.cpp. Re-flash to JetPack 5 or later if the board supports it.")
+  elif [[ -z "$JETPACK" ]]; then
+    SUPPORT_WHY="the L4T version could not be read; treating it as a current JetPack"
+  elif [[ "$JETPACK" == "5" && "$SOC" == "tegra194" ]]; then
+    SUPPORT="proven"; SUPPORT_WHY="the same generation as the reference node (AGX Xavier, JetPack 5)"
+  else
+    SUPPORT_WHY="same recipe as the reference node, not yet run on this board and JetPack"
+  fi
+  if (( IS_JETSON )) && [[ "$SUPPORT" != "unsupported" ]]; then
+    [[ -n "$CUDA_VER" ]] || BLOCKERS+=("No CUDA toolkit is installed and none is offered by this Jetson's package sources.")
+    NEED_KB=$(( MODEL_BYTES / 1024 + 8 * 1024 * 1024 ))
+    if [[ -z "$DATA_MOUNT" ]]; then
+      BLOCKERS+=("No suitable disk found for the models. Pass --data-dir.")
+    elif (( DATA_AVAIL_KB < NEED_KB )); then
+      BLOCKERS+=("$DATA_DIR has $(( DATA_AVAIL_KB / 1048576 )) GB free; this install needs about $(( NEED_KB / 1048576 )) GB. Add an NVMe or SSD, or pass --data-dir.")
+    fi
+  fi
+  USE_GUARD=0
+  case "$CACHE_GUARD" in
+    on) USE_GUARD=1 ;;
+    auto) [[ "$JETPACK" == "5" ]] && USE_GUARD=1 ;;
+  esac
+  if [[ -z "$JOBS" ]]; then
+    local n
+    if in_test; then n=8; else n="$(nproc 2>/dev/null || echo 2)"; fi
+    # nvcc needs more than 1.5 GB per job; -j4 hangs an 8 GB board (XavierNX-LLM notes).
+    if   (( MEM_GB < 12 )); then JOBS=2
+    elif (( MEM_GB < 24 )); then JOBS=4
+    else JOBS=$(( n > 2 ? n - 2 : 1 )); fi
+    (( JOBS > n )) && JOBS="$n"
+  fi
+  return 0
+}
+
+detect_all() {
+  detect_board; detect_l4t; detect_memory; detect_cuda
+  model_plan; detect_storage; detect_power; detect_network; detect_conflicts; assess
+}
+
+report() {
+  local host
+  if in_test; then host="${ANYJETSON_FAKE_HOST:-testnode}"; else host="$(hostname 2>/dev/null || echo unknown)"; fi
+  say "anyjetson-llm $VERSION: node report for $host"
+  say
+  say "Detected"
+  row "Board" "${BOARD_MODEL:-unknown} (${SOC_NAME}, ${SOC})"
+  row "JetPack" "${JETPACK:-unknown}${L4T_MAJOR:+ (L4T $L4T_MAJOR.$L4T_REV)}"
+  row "OS" "${OS_NAME:-unknown}"
+  row "Memory" "${MEM_GB} GB"
+  case "$CUDA_SOURCE" in
+    installed) row "CUDA" "$CUDA_VER installed$( (( HAVE_NVCC )) || printf ', compiler not installed yet')" ;;
+    apt)       row "CUDA" "$CUDA_VER available from this Jetson's package sources, not installed yet" ;;
+    *)         row "CUDA" "not found" ;;
+  esac
+  if [[ -n "$CUDA_ARCH" ]]; then row "GPU target" "sm_$CUDA_ARCH"; else row "GPU target" "detected at build time"; fi
+  row "Power mode" "$POWER_MODE"
+  if ! in_test; then
+    row "Network" "${NET_IP:-no default route}$( (( HAVE_TAILSCALE )) && printf ', Tailscale %s' "${TS_IP:-installed, not connected}")"
+  fi
+  say
+  say "Support"
+  row "Status" "$SUPPORT${SUPPORT_WHY:+: $SUPPORT_WHY}"
+  if [[ "$SUPPORT" != "unsupported" ]]; then
+    say
+    say "An install would"
+    row "Use disk" "${DATA_DIR:-none found} ($(( DATA_AVAIL_KB / 1048576 )) GB free)"
+    row "Build" "llama.cpp ${LLAMA_COMMIT:0:12} with CUDA and RPC, $JOBS compile jobs (about an hour on a Xavier)"
+    (( HAVE_NVCC )) || row "Add packages" "the CUDA $CUDA_VER compiler and headers"
+    if (( SKIP_MODEL )); then
+      row "Model" "none (--skip-model)"
+    else
+      row "Model" "$MODEL_LABEL ($MODEL_TIER tier, $(gb "$MODEL_BYTES") GB download)"
+      [[ -n "$MODEL_NOTE" ]] && row "" "$MODEL_NOTE"
+    fi
+    row "Serve on" "port $PORT, with an API key"
+    row "Tegra guard" "$( (( USE_GUARD )) && printf 'on (page-cache workaround for JetPack 5)' || printf 'off')"
+  fi
+  say
+  if (( ${#CONFLICTS[@]} )); then
+    say "Already on this Jetson (an install needs --wipe)"
+    local c kind name act
+    for c in "${CONFLICTS[@]}"; do
+      IFS='|' read -r kind name act <<<"$c"
+      row "$kind $name" "--wipe would $act"
+    done
+  else
+    say "Already on this Jetson: nothing that collides with the install."
+  fi
+  if (( ${#BLOCKERS[@]} )); then
+    say
+    say "Cannot install yet"
+    local b; for b in "${BLOCKERS[@]}"; do say "  - $b"; done
+  fi
+  say
+  if (( ${#BLOCKERS[@]} )); then say "Result: NOT READY"
+  elif (( ${#CONFLICTS[@]} )); then say "Result: READY WITH --wipe"
+  else say "Result: READY"; fi
+}
+
+# ---- install steps -------------------------------------------------------------------
+need_root() { [[ $EUID -eq 0 ]] || die "Run the install with sudo (the --check mode does not need it)."; }
+
+confirm_wipe() {
+  local host; host="$(hostname)"
+  say
+  say "--wipe will change this Jetson ($host):"
+  local c kind name act
+  for c in "${CONFLICTS[@]}"; do IFS='|' read -r kind name act <<<"$c"; say "  - $kind $name: $act"; done
+  say "The operating system, user accounts and home folders are not touched."
+  if [[ -n "$CONFIRM_WIPE" ]]; then
+    [[ "$CONFIRM_WIPE" == "$host" ]] || die "--confirm-wipe '$CONFIRM_WIPE' does not match this Jetson's hostname ($host)."
+    return 0
+  fi
+  [[ -r /dev/tty ]] || die "No terminal to confirm on. Re-run with --confirm-wipe $host."
+  local ans
+  printf 'Type the hostname (%s) to go ahead: ' "$host" > /dev/tty
+  read -r ans < /dev/tty
+  [[ "$ans" == "$host" ]] || die "Hostname did not match. Nothing was changed."
+}
+
+do_wipe() {
+  step "Clearing what collides with the install"
+  local c kind name
+  for c in "${CONFLICTS[@]}"; do
+    IFS='|' read -r kind name _ <<<"$c"
+    case "$kind" in
+      service) say "stopping $name"; systemctl disable --now "$name" >/dev/null 2>&1 || true ;;
+      ollama)
+        say "removing Ollama"
+        systemctl disable --now ollama.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/ollama.service /usr/local/bin/ollama /usr/bin/ollama
+        rm -rf /usr/share/ollama ;;
+    esac
+  done
+  systemctl daemon-reload
+  sleep 2
+  if [[ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null | head -1 || true)" ]]; then
+    die "Port $PORT is still in use by something this installer does not manage. Free it, or pick another with --port."
+  fi
+}
+
+install_packages() {
+  step "Installing build tools"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq || warn "apt-get update reported errors; continuing with the current package lists."
+  apt-get install -y --no-install-recommends build-essential pkg-config git curl ca-certificates python3 >/dev/null
+  if [[ ! -x "$CUDA_DIR/bin/nvcc" || ! -f "$CUDA_DIR/include/cublas_v2.h" ]]; then
+    say "adding the CUDA $CUDA_VER compiler and headers"
+    apt-get install -y --no-install-recommends \
+        "cuda-nvcc-$CUDA_PKG" "cuda-cudart-dev-$CUDA_PKG" "libcublas-dev-$CUDA_PKG" "libcublas-$CUDA_PKG" >/dev/null \
+      || apt-get install -y --no-install-recommends "cuda-toolkit-$CUDA_PKG" >/dev/null \
+      || die "Could not install the CUDA $CUDA_VER build packages from this Jetson's package sources."
+    apt-get install -y --no-install-recommends "cuda-nvml-dev-$CUDA_PKG" >/dev/null 2>&1 || true
+  fi
+  [[ -x "$CUDA_DIR/bin/nvcc" ]] || die "nvcc not found in $CUDA_DIR after installing the CUDA packages."
+
+  CMAKE="cmake"
+  local v=""
+  have cmake || apt-get install -y --no-install-recommends cmake >/dev/null 2>&1 || true
+  have cmake && v="$(cmake --version | sed -n '1s/.* \([0-9.]\+\).*/\1/p')"
+  if [[ -z "$v" ]] || ! ver_ge "$v" "3.18"; then
+    # Ubuntu 20.04 (JetPack 5) ships CMake 3.16; llama.cpp's CUDA build needs 3.18.
+    CMAKE="$DATA_DIR/tools/cmake/bin/cmake"
+    if [[ ! -x "$CMAKE" ]]; then
+      say "fetching CMake $CMAKE_FALLBACK_VERSION (the system one is ${v:-missing})"
+      mkdir -p "$DATA_DIR/tools/cmake"
+      curl -fsSL "https://github.com/Kitware/CMake/releases/download/v$CMAKE_FALLBACK_VERSION/cmake-$CMAKE_FALLBACK_VERSION-linux-aarch64.tar.gz" \
+        | tar -xz --strip-components=1 -C "$DATA_DIR/tools/cmake"
+    fi
+  fi
+}
+
+# The rest of this repository (patches). Uses the checkout next to this script
+# when there is one, otherwise clones it.
+locate_repo() {
+  local self="${BASH_SOURCE[0]:-}"
+  if [[ -n "$self" && -f "$self" && -d "$(dirname "$self")/patches" ]]; then
+    REPO_DIR="$(cd "$(dirname "$self")" && pwd)"
+    return 0
+  fi
+  REPO_DIR="$PREFIX/repo"
+  if [[ -d "$REPO_DIR/.git" ]]; then
+    git -C "$REPO_DIR" pull -q --ff-only || warn "could not update $REPO_DIR; using the copy already there."
+  else
+    mkdir -p "$PREFIX"
+    git clone -q --depth 1 "$REPO_URL" "$REPO_DIR"
+  fi
+}
+
+build_llama() {
+  step "Building llama.cpp ${LLAMA_COMMIT:0:12} (this is the long step)"
+  local src="$DATA_DIR/src" bld="$DATA_DIR/build" stamp="$DATA_DIR/build/.anyjetson-build"
+  local want psum
+  psum="$(cat "$REPO_DIR"/patches/xaviernx-llm/*.patch | sha256sum | cut -c1-12)"
+  want="$LLAMA_COMMIT cuda=$CUDA_VER arch=${CUDA_ARCH:-native} patches=$psum"
+  if [[ -x "$bld/bin/llama-server" && -f "$stamp" && "$(cat "$stamp")" == "$want" ]]; then
+    say "already built for this configuration; skipping"
+    return 0
+  fi
+  mkdir -p "$src"
+  if [[ ! -d "$src/.git" ]]; then
+    git -C "$src" init -q
+    git -C "$src" remote add origin "$LLAMA_REPO"
+  fi
+  git -C "$src" fetch -q --depth 1 origin "$LLAMA_COMMIT"
+  git -C "$src" checkout -q -f --detach FETCH_HEAD
+  git -C "$src" clean -qfd
+  [[ "$(git -C "$src" rev-parse HEAD)" == "$LLAMA_COMMIT" ]] || die "llama.cpp checkout is not at the pinned commit."
+  local p
+  for p in "$REPO_DIR"/patches/xaviernx-llm/*.patch; do
+    say "applying $(basename "$p")"
+    git -C "$src" apply "$p" || die "Patch $(basename "$p") does not apply to llama.cpp ${LLAMA_COMMIT:0:12}."
+  done
+
+  export PATH="$CUDA_DIR/bin:$PATH" CUDACXX="$CUDA_DIR/bin/nvcc"
+  local args=(-S "$src" -B "$bld" -DCMAKE_BUILD_TYPE=Release
+              -DGGML_CUDA=ON -DGGML_RPC=ON
+              # Tegra's CUDA driver reports virtual memory management but
+              # cuMemAddressReserve() fails, which crashes image prompts.
+              -DGGML_CUDA_NO_VMM=ON
+              -DCUDAToolkit_ROOT="$CUDA_DIR"
+              -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
+              -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF)
+  # Known chips get an explicit GPU target (CUDA 11.4 cannot detect one itself);
+  # anything else is left to CMake's "native" detection.
+  [[ -n "$CUDA_ARCH" ]] && args+=(-DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH")
+  rm -rf "$bld"
+  "$CMAKE" "${args[@]}" > "$DATA_DIR/logs/cmake-configure.log" 2>&1 \
+    || die "CMake configure failed. See $DATA_DIR/logs/cmake-configure.log"
+  say "compiling with $JOBS jobs; progress is in $DATA_DIR/logs/build.log"
+  "$CMAKE" --build "$bld" --target llama-server ggml-rpc-server -j "$JOBS" > "$DATA_DIR/logs/build.log" 2>&1 \
+    || die "Build failed. See $DATA_DIR/logs/build.log"
+  [[ -x "$bld/bin/llama-server" ]] || die "Build finished but llama-server is missing."
+  printf '%s' "$want" > "$stamp"
+}
+
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
+
+fetch_file() {
+  local url="$1" sha="$2" bytes="$3" dest="$4" try
+  if [[ -f "$dest" && "$(stat -c %s "$dest")" == "$bytes" && "$(sha_of "$dest")" == "$sha" ]]; then
+    say "have $(basename "$dest")"
+    return 0
+  fi
+  say "downloading $(basename "$dest") ($(gb "$bytes") GB)"
+  for try in 1 2 3 4 5; do
+    curl -fL --retry 3 --retry-delay 10 -C - -sS -o "$dest.part" "$url" && break
+    [[ $try -eq 5 ]] && die "Download failed after 5 attempts: $url"
+    say "retry $try"; sleep 20
+  done
+  say "verifying $(basename "$dest")"
+  [[ "$(sha_of "$dest.part")" == "$sha" ]] || die "Checksum mismatch for $(basename "$dest"). The partial file is at $dest.part"
+  mv "$dest.part" "$dest"
+}
+
+fetch_model() {
+  (( SKIP_MODEL )) && return 0
+  step "Getting the model: $MODEL_LABEL"
+  MODEL_DIR="$DATA_DIR/models/$MODEL_ID"
+  mkdir -p "$MODEL_DIR"
+  local e url sha bytes name
+  for e in "${MODEL_FILES[@]}"; do
+    IFS='|' read -r url sha bytes name <<<"$e"
+    fetch_file "$url" "$sha" "$bytes" "$MODEL_DIR/$name"
+  done
+}
+
+write_config() {
+  step "Writing the configuration and services"
+  mkdir -p "$ETC"
+  if ! id "$SVC_USER" >/dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/anyjetson-run --create-home --shell /usr/sbin/nologin "$SVC_USER"
+  fi
+  local g
+  for g in video render; do getent group "$g" >/dev/null && usermod -aG "$g" "$SVC_USER"; done
+
+  if ! grep -q '^LLAMA_API_KEY=.' "$ETC/llama-server.env" 2>/dev/null; then
+    ( umask 077; printf 'LLAMA_API_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" > "$ETC/llama-server.env" )
+  fi
+  chown root:"$SVC_USER" "$ETC/llama-server.env"; chmod 640 "$ETC/llama-server.env"
+
+  {
+    printf 'version = 1\n\n; Written by anyjetson-llm %s. Context is pinned on purpose: letting the\n' "$VERSION"
+    printf '; server pick it can spill the model onto the CPU.\n\n[*]\nn-gpu-layers = 999\nparallel = 1\njinja = true\n'
+    printf '; give the memory back after 15 idle minutes; the next message reloads the model\nsleep-idle-seconds = 900\n'
+    if (( ! SKIP_MODEL )); then
+      printf '\n[%s]\nmodel = %s\n' "$MODEL_ID" "$DATA_DIR/models/$MODEL_ID/$MODEL_MAIN"
+      [[ -n "$MODEL_MMPROJ" ]] && printf 'mmproj = %s\n' "$DATA_DIR/models/$MODEL_ID/$MODEL_MMPROJ"
+      printf 'c = %s\n' "$MODEL_CTX"
+      # Qwen4's second file is an n-gram table that must stay on disk.
+      (( MODEL_LAZY )) && printf 'load-mode = mmap\nlazy-mode = on\n'
+    fi
+  } > "$ETC/models.ini"
+
+  local memdir="MemoryLimit" guard_lines=""
+  [[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" == "cgroup2fs" ]] && memdir="MemoryMax"
+  if (( USE_GUARD )); then
+    # Bounds the file cache the server may hold while reading a model, so the
+    # GPU allocation finds free memory. GPU memory is not charged to this limit.
+    guard_lines="$memdir=$(( (MEM_GB + 3) / 4 > 2 ? (MEM_GB + 3) / 4 : 2 ))G"
+  fi
+  cat > "/etc/systemd/system/$UNIT_SERVER" <<EOF
+[Unit]
+Description=anyjetson-llm: llama.cpp server (router mode)
+Documentation=$REPO_URL
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=$DATA_DIR
+
+[Service]
+User=$SVC_USER
+Group=$SVC_USER
+WorkingDirectory=/var/lib/anyjetson-run
+EnvironmentFile=$ETC/llama-server.env
+Environment=LD_LIBRARY_PATH=$DATA_DIR/build/bin:$CUDA_DIR/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia
+ExecStart=$DATA_DIR/build/bin/llama-server --host 0.0.0.0 --port $PORT --models-preset $ETC/models.ini --models-max 1
+$guard_lines
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  if (( USE_GUARD )); then
+    # On Tegra with JetPack 5, cudaMalloc goes through NvMap, which fails instead
+    # of evicting the page cache. Empty the cache as each model starts loading.
+    cat > "/etc/systemd/system/$UNIT_GUARD" <<EOF
+[Unit]
+Description=anyjetson-llm: empty the page cache as a model starts loading
+After=$UNIT_SERVER
+PartOf=$UNIT_SERVER
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'journalctl -u $UNIT_SERVER -f -n 0 -o cat | grep --line-buffered -E "spawning server instance with name=|server is exiting sleeping state" | while read -r line; do sync; echo 1 > /proc/sys/vm/drop_caches; done'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=$UNIT_SERVER
+EOF
+  else
+    systemctl disable --now "$UNIT_GUARD" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$UNIT_GUARD"
+  fi
+
+  cat > "$ETC/node.env" <<EOF
+# Written by anyjetson-llm $VERSION on $(date -u +%Y-%m-%dT%H:%M:%SZ)
+ANYJETSON_VERSION=$VERSION
+BOARD="$BOARD_MODEL"
+SOC=$SOC
+JETPACK=$JETPACK
+L4T=$L4T_MAJOR.$L4T_REV
+CUDA=$CUDA_VER
+MEM_GB=$MEM_GB
+DATA_DIR=$DATA_DIR
+PORT=$PORT
+LLAMA_COMMIT=$LLAMA_COMMIT
+MODEL_ID=$( (( SKIP_MODEL )) && printf none || printf '%s' "$MODEL_ID")
+EOF
+  systemctl daemon-reload
+  systemctl enable "$UNIT_SERVER" >/dev/null 2>&1
+  (( USE_GUARD )) && systemctl enable "$UNIT_GUARD" >/dev/null 2>&1
+  systemctl restart "$UNIT_SERVER"
+  if (( USE_GUARD )); then systemctl restart "$UNIT_GUARD"; fi
+}
+
+self_test() {
+  step "Self-test"
+  local url="http://127.0.0.1:$PORT" _
+  for _ in $(seq 1 60); do
+    curl -sf --max-time 3 "$url/health" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  curl -sf --max-time 3 "$url/health" >/dev/null 2>&1 \
+    || die "The model server did not come up. See: journalctl -u $UNIT_SERVER -n 80"
+  say "server is up"
+  (( SKIP_MODEL )) && return 0
+  say "loading the model for a first prompt (a large model takes a minute or two)"
+  LLM_URL="$url" LLM_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$ETC/llama-server.env")" \
+  LLM_MODEL="$MODEL_ID" LLM_VISION="$( [[ -n "$MODEL_MMPROJ" ]] && echo 1 || echo 0)" python3 - <<'PY' \
+    || die "The self-test prompt failed. See: journalctl -u anyjetson-llama -n 80"
+import base64, json, os, struct, sys, urllib.request, zlib
+
+def ask(content, max_tokens):
+    body = {"model": os.environ["LLM_MODEL"], "stream": False, "temperature": 0, "max_tokens": max_tokens,
+            "messages": [{"role": "user", "content": content}],
+            "chat_template_kwargs": {"enable_thinking": False}}
+    req = urllib.request.Request(os.environ["LLM_URL"] + "/v1/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["LLM_KEY"]})
+    with urllib.request.urlopen(req, timeout=900) as r:
+        d = json.load(r)
+    return d["choices"][0]["message"]["content"].strip(), d.get("timings", {})
+
+text, t = ask("Count from one to twenty in words, separated by commas.", 96)
+if not text:
+    sys.exit("empty reply to the text prompt")
+print("text prompt: ok, %.1f tokens/second" % t.get("predicted_per_second", 0.0))
+
+if os.environ["LLM_VISION"] == "1":
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    size = 64
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * size for _ in range(size))   # a solid red square
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    uri = "data:image/png;base64," + base64.b64encode(png).decode()
+    text, _ = ask([{"type": "text", "text": "What single colour fills this image? Answer with one word."},
+                   {"type": "image_url", "image_url": {"url": uri}}], 16)
+    if "red" not in text.lower():
+        sys.exit("image prompt answered %r, expected red" % text)
+    print("image prompt: ok")
+PY
+}
+
+do_uninstall() {
+  need_root
+  step "Removing anyjetson-llm"
+  local data=""
+  [[ -r "$ETC/node.env" ]] && data="$(sed -n 's/^DATA_DIR=//p' "$ETC/node.env")"
+  systemctl disable --now "$UNIT_GUARD" "$UNIT_SERVER" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$UNIT_GUARD" "/etc/systemd/system/$UNIT_SERVER"
+  systemctl daemon-reload
+  rm -rf "$PREFIX" "$ETC"
+  if (( PURGE )) && [[ -n "$data" && "$(basename "$data")" == "anyjetson" ]]; then
+    rm -rf "$data"; say "removed $data"
+  elif [[ -n "$data" ]]; then
+    say "kept the build and models in $data (use --uninstall --purge to delete them)"
+  fi
+  say "done"
+}
+
+do_install() {
+  need_root
+  detect_all
+  report
+  (( ${#BLOCKERS[@]} )) && die "This Jetson is not ready for an install. See 'Cannot install yet' above."
+  if (( ${#CONFLICTS[@]} )); then
+    (( WIPE )) || die "This Jetson already runs a local model server. Re-run with --wipe to replace it, or leave it as it is."
+    confirm_wipe
+    do_wipe
+  fi
+  mkdir -p "$DATA_DIR/logs" "$PREFIX"
+  install_packages
+  locate_repo
+  build_llama
+  fetch_model
+  write_config
+  self_test
+  step "Done"
+  local ip; ip="${TS_IP:-${NET_IP:-<this-jetson>}}"
+  say "Chat page:  http://$ip:$PORT   (it asks for the API key)"
+  say "API:        http://$ip:$PORT/v1   (OpenAI-compatible)"
+  say "API key:    sudo cat $ETC/llama-server.env"
+  say "Logs:       journalctl -u $UNIT_SERVER -f"
+}
+
+main() {
+  case "$MODE" in
+    check) detect_all; report ;;
+    uninstall) do_uninstall ;;
+    install) do_install ;;
+  esac
+}
+
+# Wrapped so a truncated download cannot run half a script.
+[[ "${ANYJETSON_SOURCE_ONLY:-}" == "1" ]] || main
