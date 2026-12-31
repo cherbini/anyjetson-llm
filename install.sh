@@ -872,6 +872,10 @@ write_config() {
     # GPU allocation finds free memory. GPU memory is not charged to this limit.
     guard_lines="$memdir=$(( (MEM_GB + 3) / 4 > 2 ? (MEM_GB + 3) / 4 : 2 ))G"
   fi
+  # Xavier GPUs (SM72): XavierNX-LLM's dense-rows path. Measured on an AGX Xavier:
+  # +12% on a dense 7B Q4_K_M model, +1% on Qwen4-35B (a mixture of experts).
+  local sm72_line=""
+  [[ "$SOC" == "tegra194" ]] && sm72_line="Environment=GGML_CUDA_SM72_DENSE_ROWS=1"
   cat > "/etc/systemd/system/$UNIT_SERVER" <<EOF
 [Unit]
 Description=anyjetson-llm: llama.cpp server (router mode)
@@ -886,6 +890,7 @@ Group=$SVC_USER
 WorkingDirectory=$RUN_DIR
 EnvironmentFile=$ETC/llama-server.env
 Environment=LD_LIBRARY_PATH=$DATA_DIR/build/bin:$CUDA_DIR/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia
+$sm72_line
 ExecStart=$DATA_DIR/build/bin/llama-server --host 0.0.0.0 --port $PORT --models-preset $ETC/models.ini --models-max 1
 $guard_lines
 Restart=on-failure

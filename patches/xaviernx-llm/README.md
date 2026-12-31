@@ -14,9 +14,14 @@ They apply to llama.cpp `59b716523f1ba73be12a9f0f51eb4c072b7fa523`, which is why
 | `0002-sched-early-inputs` | Scheduler: uploads inputs of single-split backends at graph start so they overlap earlier splits | `GGML_SCHED_EARLY_INPUTS=1` |
 | `0003-cuda-sm72-dense-rows` | CUDA on Xavier (SM72): a faster path for large dense Q4_K/Q6_K matrix-vector products | `GGML_CUDA_SM72_DENSE_ROWS=1` |
 
-All three are gated by environment variables. anyjetson-llm 0.1 builds them in
-and leaves the switches off, so a single node behaves like stock llama.cpp. They
-are there so that pool mode can turn them on without a rebuild.
+All three are gated by environment variables, so a build with them behaves like
+stock llama.cpp until a switch is set.
+
+- Pool workers and the pooled model on the head run with all of them on.
+- A single node on a Xavier (SM72) runs with `GGML_CUDA_SM72_DENSE_ROWS=1`.
+  Measured on an AGX Xavier 32 GB with the same binary, switch off and on:
+  Qwen2.5-Coder-7B Q4_K_M 15.7 to 17.5 tokens/second; Qwen4-35B-A3B UD-Q3_K_XL
+  16.4 to 16.5 (within noise, as the patch leaves the expert path alone).
 
 Not included here: XavierNX-LLM's MTP draft-vocabulary patches and its per-model
 patches. See that repository for them and for its benchmark and validation suite.
