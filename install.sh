@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 REPO_URL="https://github.com/cherbini/anyjetson-llm"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 # The commit the XavierNX-LLM patches apply to. Every node of a cluster must run
@@ -23,6 +23,8 @@ ETC="/etc/anyjetson"
 SVC_USER="anyjetson"
 UNIT_SERVER="anyjetson-llama.service"
 UNIT_GUARD="anyjetson-cache-guard.service"
+UNIT_GATEWAY="anyjetson-gateway.service"
+RUN_DIR="/var/lib/anyjetson-run"
 
 # Test hook: tests/run.sh points this at a fixture tree. Never set it on a real node.
 R="${ANYJETSON_TEST_ROOT:-}"
@@ -41,6 +43,13 @@ POWER="max"             # max | keep
 SKIP_MODEL=0
 PURGE=0
 POWER_PENDING=0
+ROLE="single"           # single | head
+JOIN=""                 # head address[:port] to join
+TOKEN=""
+GW_PORT=8900
+ADOPT_URL=""            # head only: front an existing llama-server instead of installing one
+ADOPT_KEY_FILE=""
+NODE_NAME=""
 
 usage() {
   cat <<EOF
@@ -59,10 +68,21 @@ Usage: install.sh [options]
   --power MODE          max | keep. Switch the board to its highest power mode (default max).
   --cache-guard MODE    auto | on | off. The Tegra page-cache workaround (default auto: on for JetPack 5).
   --skip-model          Install everything but do not download a model.
+
+Farm mode (many Jetsons behind one address):
+  --role head           Also run the farm gateway on this Jetson and print the join command.
+  --join HOST[:PORT]    Install, then join the farm whose head is at HOST. Needs --token.
+  --token TOKEN         The join token the head printed.
+  --gateway-port N      Port for the gateway on a head (default 8900).
+  --name NAME           This node's name in the farm (default: the hostname).
+  --adopt-existing URL  With --role head: put the gateway in front of a llama-server that is
+                        already running at URL, and install nothing else. Needs --adopt-key-file.
+  --adopt-key-file FILE File holding that server's key as LLAMA_API_KEY=...
+
   --uninstall           Stop and remove the services and $PREFIX. Add --purge to delete the models too.
   -h, --help            This text.
 
-Not in this version yet: --role head, --join (farm and pool mode).
+Not in this version yet: pool mode (one model split across Jetsons).
 EOF
 }
 
@@ -80,9 +100,13 @@ while [[ $# -gt 0 ]]; do
     --skip-model) SKIP_MODEL=1 ;;
     --uninstall) MODE="uninstall" ;;
     --purge) PURGE=1 ;;
-    --role|--join|--token)
-      echo "anyjetson-llm $VERSION installs a single node. Farm and pool mode (--role, --join) come in the next version." >&2
-      exit 2 ;;
+    --role) ROLE="${2:?--role needs head or single}"; shift ;;
+    --join) JOIN="${2:?--join needs the head address}"; shift ;;
+    --token) TOKEN="${2:?--token needs the join token}"; shift ;;
+    --gateway-port) GW_PORT="${2:?--gateway-port needs a number}"; shift ;;
+    --name) NODE_NAME="${2:?--name needs a name}"; shift ;;
+    --adopt-existing) ADOPT_URL="${2:?--adopt-existing needs a URL}"; shift ;;
+    --adopt-key-file) ADOPT_KEY_FILE="${2:?--adopt-key-file needs a path}"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
   esac
@@ -90,6 +114,17 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port must be a number" >&2; exit 2; }
+[[ "$GW_PORT" =~ ^[0-9]+$ ]] || { echo "--gateway-port must be a number" >&2; exit 2; }
+case "$ROLE" in single|head) ;; *) echo "--role must be head or single" >&2; exit 2 ;; esac
+if [[ -n "$JOIN" ]]; then
+  [[ "$ROLE" == "single" ]] || { echo "A head cannot --join another head." >&2; exit 2; }
+  [[ -n "$TOKEN" ]] || { echo "--join needs --token (the head prints both)." >&2; exit 2; }
+fi
+if [[ -n "$ADOPT_URL" ]]; then
+  [[ "$ROLE" == "head" && -n "$ADOPT_KEY_FILE" ]] || { echo "--adopt-existing needs --role head and --adopt-key-file." >&2; exit 2; }
+  [[ "$ADOPT_URL" =~ ^http://[^/]+$ ]] || { echo "--adopt-existing must look like http://127.0.0.1:8090" >&2; exit 2; }
+fi
+[[ -z "$NODE_NAME" || "$NODE_NAME" =~ ^[A-Za-z0-9._-]{1,63}$ ]] || { echo "--name may use letters, digits, dot, dash and underscore." >&2; exit 2; }
 case "$POWER" in max|keep) ;; *) echo "--power must be max or keep" >&2; exit 2 ;; esac
 case "$CACHE_GUARD" in auto|on|off) ;; *) echo "--cache-guard must be auto, on or off" >&2; exit 2 ;; esac
 
@@ -445,6 +480,8 @@ report() {
       [[ -n "$MODEL_NOTE" ]] && row "" "$MODEL_NOTE"
     fi
     row "Serve on" "port $PORT, with an API key"
+    if [[ "$ROLE" == "head" ]]; then row "Farm" "head: gateway on port $GW_PORT"
+    elif [[ -n "$JOIN" ]]; then row "Farm" "joins the head at $JOIN"; fi
     row "Tegra guard" "$( (( USE_GUARD )) && printf 'on (page-cache workaround for JetPack 5)' || printf 'off')"
   fi
   say
@@ -654,14 +691,21 @@ fetch_model() {
   done
 }
 
+ensure_user() {
+  if ! id "$SVC_USER" >/dev/null 2>&1; then
+    useradd --system --home-dir "$RUN_DIR" --create-home --shell /usr/sbin/nologin "$SVC_USER"
+  fi
+  mkdir -p "$RUN_DIR"; chown "$SVC_USER":"$SVC_USER" "$RUN_DIR"; chmod 750 "$RUN_DIR"
+  local g
+  for g in video render; do
+    if getent group "$g" >/dev/null; then usermod -aG "$g" "$SVC_USER"; fi
+  done
+}
+
 write_config() {
   step "Writing the configuration and services"
   mkdir -p "$ETC"
-  if ! id "$SVC_USER" >/dev/null 2>&1; then
-    useradd --system --home-dir /var/lib/anyjetson-run --create-home --shell /usr/sbin/nologin "$SVC_USER"
-  fi
-  local g
-  for g in video render; do getent group "$g" >/dev/null && usermod -aG "$g" "$SVC_USER"; done
+  ensure_user
 
   if ! grep -q '^LLAMA_API_KEY=.' "$ETC/llama-server.env" 2>/dev/null; then
     ( umask 077; printf 'LLAMA_API_KEY=%s\n' "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" > "$ETC/llama-server.env" )
@@ -699,7 +743,7 @@ RequiresMountsFor=$DATA_DIR
 [Service]
 User=$SVC_USER
 Group=$SVC_USER
-WorkingDirectory=/var/lib/anyjetson-run
+WorkingDirectory=$RUN_DIR
 EnvironmentFile=$ETC/llama-server.env
 Environment=LD_LIBRARY_PATH=$DATA_DIR/build/bin:$CUDA_DIR/lib64:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu/nvidia
 ExecStart=$DATA_DIR/build/bin/llama-server --host 0.0.0.0 --port $PORT --models-preset $ETC/models.ini --models-max 1
@@ -802,13 +846,154 @@ if os.environ["LLM_VISION"] == "1":
 PY
 }
 
+node_name() {
+  if [[ -n "$NODE_NAME" ]]; then printf '%s' "$NODE_NAME"; else hostname | tr -c 'A-Za-z0-9._-\n' '-' | cut -c1-63; fi
+}
+
+# The farm gateway: one address in front of every node. Runs on the head.
+install_gateway() {
+  step "Setting up the farm gateway on port $GW_PORT"
+  ensure_user
+  mkdir -p "$ETC" "$PREFIX/bin"
+  if [[ -n "$(ss -ltnH "sport = :$GW_PORT" 2>/dev/null | head -1 || true)" ]] \
+     && ! systemctl is-active --quiet "$UNIT_GATEWAY" 2>/dev/null; then
+    die "Port $GW_PORT is already in use. Pick another with --gateway-port."
+  fi
+  install -m 755 "$REPO_DIR/cluster/gateway.py" "$PREFIX/bin/gateway.py"
+  install -m 755 "$REPO_DIR/cluster/anyjetson" /usr/local/bin/anyjetson
+  local local_url="http://127.0.0.1:$PORT" key_file="$ETC/llama-server.env"
+  if [[ -n "$ADOPT_URL" ]]; then local_url="$ADOPT_URL"; key_file="$ADOPT_KEY_FILE"; fi
+  GW_CFG="$ETC/gateway.json" GW_NODES="$RUN_DIR/nodes.json" GW_PORT="$GW_PORT" \
+  N_NAME="$(node_name)" N_URL="$local_url" N_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$key_file" | head -1)" \
+  N_BOARD="$BOARD_MODEL" N_MEM="$MEM_GB" N_JP="$JETPACK" N_VER="$VERSION" python3 - <<'PY'
+import json, os, secrets, time
+cfg_path, nodes_path = os.environ["GW_CFG"], os.environ["GW_NODES"]
+cfg = {}
+if os.path.exists(cfg_path):
+    cfg = json.load(open(cfg_path))
+cfg.setdefault("cluster_key", secrets.token_urlsafe(32))      # kept across re-installs
+cfg.setdefault("join_token", secrets.token_urlsafe(24))
+cfg.update(port=int(os.environ["GW_PORT"]), nodes_file=nodes_path)
+json.dump(cfg, open(cfg_path, "w"), indent=1)
+nodes = json.load(open(nodes_path)) if os.path.exists(nodes_path) else []
+me = {"name": os.environ["N_NAME"], "url": os.environ["N_URL"], "key": os.environ["N_KEY"], "slots": 1,
+      "board": os.environ["N_BOARD"], "mem_gb": int(os.environ["N_MEM"] or 0), "jetpack": os.environ["N_JP"],
+      "version": os.environ["N_VER"], "joined": int(time.time())}
+old = [n for n in nodes if n["name"] == me["name"]]
+if old:
+    me["joined"] = old[0].get("joined", me["joined"])
+nodes = [me] + [n for n in nodes if n["name"] != me["name"]]
+json.dump(nodes, open(nodes_path, "w"), indent=1)
+PY
+  chown root:"$SVC_USER" "$ETC/gateway.json"; chmod 640 "$ETC/gateway.json"
+  chown "$SVC_USER":"$SVC_USER" "$RUN_DIR/nodes.json"; chmod 600 "$RUN_DIR/nodes.json"
+  cat > "/etc/systemd/system/$UNIT_GATEWAY" <<UNIT
+[Unit]
+Description=anyjetson-llm: farm gateway
+Documentation=$REPO_URL
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SVC_USER
+Group=$SVC_USER
+WorkingDirectory=$RUN_DIR
+ExecStart=/usr/bin/python3 $PREFIX/bin/gateway.py --config $ETC/gateway.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable "$UNIT_GATEWAY" >/dev/null 2>&1
+  systemctl restart "$UNIT_GATEWAY"
+  local _ ok=0
+  for _ in $(seq 1 30); do
+    if curl -sf --max-time 3 "http://127.0.0.1:$GW_PORT/health" >/dev/null 2>&1; then ok=1; break; fi
+    sleep 1
+  done
+  (( ok )) || die "The gateway is not healthy. See: journalctl -u $UNIT_GATEWAY -n 40"
+  say "gateway is up and sees this node's model server"
+}
+
+# A worker tells the head where it is and hands over its API key, so the head
+# can send it work. Meant for a private network (Tailscale or a trusted LAN).
+join_cluster() {
+  step "Joining the farm at $JOIN"
+  local head_host="${JOIN%%:*}" head_port=8900 head_ip my_ip
+  [[ "$JOIN" == *:* ]] && head_port="${JOIN##*:}"
+  head_ip="$(getent ahostsv4 "$head_host" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  [[ -n "$head_ip" ]] || die "Cannot resolve the head address '$head_host'."
+  my_ip="$(ip -4 route get "$head_ip" 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1 || true)"
+  [[ -n "$my_ip" ]] || die "No route from this Jetson to the head at $head_ip. Is Tailscale up on both?"
+  J_URL="http://$head_ip:$head_port/cluster/join" J_TOKEN="$TOKEN" N_NAME="$(node_name)" \
+  N_URL="http://$my_ip:$PORT" N_KEY="$(sed -n 's/^LLAMA_API_KEY=//p' "$ETC/llama-server.env" | head -1)" \
+  N_BOARD="$BOARD_MODEL" N_MEM="$MEM_GB" N_JP="$JETPACK" N_VER="$VERSION" python3 - <<'PY' \
+    || die "Could not join the farm. Check the address, the token, and that the head can reach this Jetson."
+import json, os, sys, urllib.error, urllib.request
+body = {"name": os.environ["N_NAME"], "url": os.environ["N_URL"], "key": os.environ["N_KEY"], "slots": 1,
+        "board": os.environ["N_BOARD"], "mem_gb": int(os.environ["N_MEM"] or 0), "jetpack": os.environ["N_JP"],
+        "version": os.environ["N_VER"]}
+req = urllib.request.Request(os.environ["J_URL"], data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["J_TOKEN"]})
+try:
+    with urllib.request.urlopen(req, timeout=30) as r:
+        d = json.load(r)
+except urllib.error.HTTPError as e:
+    sys.exit("the head answered %d: %s" % (e.code, e.read().decode(errors="replace")[:200]))
+except OSError as e:
+    sys.exit("could not reach the head: %s" % e)
+if not d.get("reachable"):
+    sys.exit("joined as %s, but the head cannot reach %s. Check the network path from the head to this Jetson."
+             % (d.get("name"), os.environ["N_URL"]))
+print("joined as %s; the farm now has %d node(s)" % (d["name"], d["nodes"]))
+PY
+  printf 'CLUSTER_HEAD=%s:%s\n' "$head_ip" "$head_port" >> "$ETC/node.env"
+}
+
+farm_summary() {
+  local ip="$1" key token
+  key="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cluster_key"])' "$ETC/gateway.json")"
+  token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["join_token"])' "$ETC/gateway.json")"
+  say
+  say "Farm address:  http://$ip:$GW_PORT/v1   (OpenAI-compatible; use this one, not a node's)"
+  say "Farm API key:  $key"
+  say "Farm status:   sudo anyjetson status"
+  say
+  say "To add a Jetson to this farm, run on it:"
+  say "  curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --join $ip:$GW_PORT --token $token"
+}
+
+# --role head --adopt-existing: this Jetson already serves a model and must not
+# be rebuilt. Only the gateway is added; the existing server is left alone.
+do_adopt_head() {
+  need_root
+  detect_board; detect_l4t; detect_memory; detect_network
+  step "Adopting the model server at $ADOPT_URL as the farm's first node"
+  [[ -r "$ADOPT_KEY_FILE" ]] || die "Cannot read $ADOPT_KEY_FILE."
+  grep -q '^LLAMA_API_KEY=.' "$ADOPT_KEY_FILE" || die "$ADOPT_KEY_FILE has no LLAMA_API_KEY=... line."
+  curl -sf --max-time 5 "$ADOPT_URL/health" >/dev/null 2>&1 || die "Nothing healthy answers at $ADOPT_URL/health."
+  have git || die "git is needed to fetch the gateway. Install it and re-run."
+  mkdir -p "$PREFIX" "$ETC"
+  locate_repo
+  install_gateway
+  if [[ ! -f "$ETC/node.env" ]]; then
+    printf '# Written by anyjetson-llm %s. This node was adopted: its model server is not managed here.\nANYJETSON_VERSION=%s\nADOPTED=1\nBOARD="%s"\nMODEL_ID=existing\nPORT=%s\n' \
+      "$VERSION" "$VERSION" "$BOARD_MODEL" "${ADOPT_URL##*:}" > "$ETC/node.env"
+  fi
+  step "Done"
+  farm_summary "${TS_IP:-${NET_IP:-<this-jetson>}}"
+}
+
 do_uninstall() {
   need_root
   step "Removing anyjetson-llm"
   local data=""
   [[ -r "$ETC/node.env" ]] && data="$(sed -n 's/^DATA_DIR=//p' "$ETC/node.env")"
-  systemctl disable --now "$UNIT_GUARD" "$UNIT_SERVER" >/dev/null 2>&1 || true
-  rm -f "/etc/systemd/system/$UNIT_GUARD" "/etc/systemd/system/$UNIT_SERVER"
+  systemctl disable --now "$UNIT_GATEWAY" "$UNIT_GUARD" "$UNIT_SERVER" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$UNIT_GATEWAY" "/etc/systemd/system/$UNIT_GUARD" "/etc/systemd/system/$UNIT_SERVER"
+  rm -f /usr/local/bin/anyjetson "$RUN_DIR/nodes.json"
   systemctl daemon-reload
   rm -rf "$PREFIX" "$ETC"
   if (( PURGE )) && [[ -n "$data" && "$(basename "$data")" == "anyjetson" ]]; then
@@ -837,12 +1022,15 @@ do_install() {
   fetch_model
   write_config
   self_test
+  if [[ "$ROLE" == "head" ]]; then install_gateway; fi
+  if [[ -n "$JOIN" ]]; then join_cluster; fi
   step "Done"
   local ip; ip="${TS_IP:-${NET_IP:-<this-jetson>}}"
   say "Chat page:  http://$ip:$PORT   (it asks for the API key)"
   say "API:        http://$ip:$PORT/v1   (OpenAI-compatible)"
   say "API key:    sudo cat $ETC/llama-server.env"
   say "Logs:       journalctl -u $UNIT_SERVER -f"
+  if [[ "$ROLE" == "head" ]]; then farm_summary "$ip"; fi
   if (( POWER_PENDING )); then say "Power mode: still $POWER_NOW. Run 'sudo nvpmodel -m $POWER_MAX_ID' and reboot for $POWER_MAX."; fi
 }
 
@@ -850,7 +1038,7 @@ main() {
   case "$MODE" in
     check) detect_all; report ;;
     uninstall) do_uninstall ;;
-    install) do_install ;;
+    install) if [[ -n "$ADOPT_URL" ]]; then do_adopt_head; else do_install; fi ;;
   esac
 }
 

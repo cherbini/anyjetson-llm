@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""anyjetson: look at this node or, on a head node, at the whole farm.
+
+  sudo anyjetson status         nodes, their models and load
+  sudo anyjetson join-command   the command a new Jetson runs to join this head
+
+Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+ETC = os.environ.get("ANYJETSON_ETC", "/etc/anyjetson")
+REPO_RAW = "https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh"
+
+
+def read_env(path):
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.rstrip("\n").split("=", 1)
+                    out[k] = v.strip('"')
+    except PermissionError:
+        sys.exit("Run this with sudo.")
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def gateway_config():
+    try:
+        with open(os.path.join(ETC, "gateway.json")) as f:
+            return json.load(f)
+    except PermissionError:
+        sys.exit("Run this with sudo.")
+    except FileNotFoundError:
+        return None
+
+
+def my_address():
+    try:
+        ip = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=5).stdout.split()
+        if ip:
+            return ip[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        out = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=5).stdout
+        return out.split(" src ")[1].split()[0]
+    except (OSError, IndexError, subprocess.SubprocessError):
+        return "<this-jetson>"
+
+
+def status():
+    node = read_env(os.path.join(ETC, "node.env"))
+    cfg = gateway_config()
+    if not cfg:
+        if not node:
+            sys.exit("anyjetson-llm is not installed on this machine.")
+        print("Single node (not a head): %s, model %s, port %s" % (node.get("BOARD"), node.get("MODEL_ID"), node.get("PORT")))
+        if node.get("CLUSTER_HEAD"):
+            print("Joined to head: %s" % node["CLUSTER_HEAD"])
+        return
+    req = urllib.request.Request("http://127.0.0.1:%s/cluster" % cfg.get("port", 8900),
+                                 headers={"Authorization": "Bearer " + cfg["cluster_key"]})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            st = json.load(r)
+    except OSError as e:
+        sys.exit("The gateway is not answering (%s). Try: journalctl -u anyjetson-gateway -n 40" % e)
+    nodes = st["nodes"]
+    print("Farm on port %s: %d node(s), %d healthy, %d request(s) waiting" % (
+        cfg.get("port", 8900), len(nodes), sum(n["healthy"] for n in nodes), st["waiting"]))
+    print()
+    fmt = "%-18s %-8s %-5s %-7s %-7s %-7s %s"
+    print(fmt % ("NODE", "STATE", "BUSY", "SERVED", "FAILED", "TOK/S", "MODELS"))
+    for n in nodes:
+        state = "up" if n["healthy"] else "DOWN"
+        if not n["healthy"] and n["last_ok"]:
+            state = "DOWN %dm" % ((time.time() - n["last_ok"]) // 60)
+        print(fmt % (n["name"][:18], state, "%d/%d" % (n["inflight"], n["slots"]), n["served"], n["failed"],
+                     n["tokens_per_second"] or "-", ", ".join(n["models"]) or "-"))
+
+
+def join_command():
+    cfg = gateway_config()
+    if not cfg:
+        sys.exit("This node is not a head. Install it with --role head first.")
+    print("curl -fsSL %s | sudo bash -s -- --join %s:%s --token %s" % (
+        REPO_RAW, my_address(), cfg.get("port", 8900), cfg["join_token"]))
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        status()
+    elif cmd == "join-command":
+        join_command()
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

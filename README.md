@@ -4,8 +4,9 @@ One command that turns an NVIDIA Jetson into a local Qwen server, on native
 llama.cpp. It reads the board, JetPack, memory and disks, then picks the build
 flags and the largest Qwen that fits.
 
-**Status: 0.1, single node.** Farm mode (many Jetsons behind one address) and
-pool mode (one model split across Jetsons) are next. See [Roadmap](#roadmap).
+**Status: 0.2, single node and farm mode.** Farm mode puts many Jetsons behind
+one address. Pool mode (one model split across Jetsons) is next. See
+[Roadmap](#roadmap).
 
 ## Install
 
@@ -54,6 +55,56 @@ Chosen from the memory the board reports:
 Every file is checked against a pinned sha256. Force a tier with
 `--model xl|large|medium|small|tiny`.
 
+## Farm mode
+
+A farm is several Jetsons that each run their own Qwen, behind one
+OpenAI-compatible address. The head sends each request to the least busy node
+that has the requested model, and queues requests when every node is busy.
+Ten nodes do ten jobs at once. A single answer is no faster than on one node.
+
+On the first Jetson:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --role head
+```
+
+It prints the farm address, the farm API key and a ready-made join command.
+On every other Jetson, run that join command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cherbini/anyjetson-llm/main/install.sh | sudo bash -s -- --join HEAD:8900 --token TOKEN
+```
+
+Then, on the head:
+
+```bash
+sudo anyjetson status         # nodes, models, load, tokens per second
+sudo anyjetson join-command   # print the join command again
+```
+
+How it behaves:
+
+- Ask for a model by name and the request goes to a node that has it. Ask for
+  `auto`, or leave the model out, and any free node answers with its own model.
+- Each node takes one request at a time; the rest wait in line (15 minutes by
+  default) instead of piling onto a busy board.
+- If a node stops answering, its requests go to another node and it is marked
+  down until it comes back.
+- Streaming replies pass straight through.
+
+**Network.** Joining sends the node's API key to the head over plain HTTP, and
+the head talks to nodes the same way. Run a farm over Tailscale or another
+private network, not across the open internet. Nodes at other sites work fine
+over Tailscale.
+
+**A Jetson that already serves a model** can become the head without being
+rebuilt: `--role head --adopt-existing http://127.0.0.1:8090 --adopt-key-file
+/etc/llama-server.env` adds only the gateway in front of the server that is
+already there.
+
+The gateway is one Python file with no dependencies
+([`cluster/gateway.py`](cluster/gateway.py)).
+
 ## Fresh or used
 
 A freshly flashed Jetson just installs. A Jetson that already runs a local
@@ -85,10 +136,8 @@ installer says so instead of rebooting.
 
 ## Roadmap
 
-1. **Single node** (this version).
-2. **Farm mode**: `--role head` and `--join`. Every node runs its own Qwen; the
-   head sends each request to the least busy node. Works across sites over
-   Tailscale.
+1. **Single node** (done).
+2. **Farm mode** (this version).
 3. **Pool mode**: one model split across nodes on the same wired network using
    llama.cpp RPC, for boards too small to hold the model alone.
 4. **Prebuilt binaries** per JetPack, to skip the compile.
@@ -108,10 +157,13 @@ from a working AGX Xavier 32 GB that serves Qwen4-35B-A3B day to day.
 
 ```bash
 tests/run.sh
+tests/test_gateway.py
 ```
 
-Runs `--check` against synthetic Jetsons of each generation and checks the
-decisions. It tests the logic, not the hardware.
+The first runs `--check` against synthetic Jetsons of each generation and
+checks the decisions. The second runs the farm gateway against stand-in model
+servers: routing, queueing, failover, streaming, joining. Both test the logic,
+not the hardware.
 
 ## License
 
