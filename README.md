@@ -226,23 +226,30 @@ Run on the reference node (AGX Xavier 32 GB, JetPack 5):
 - `--check`, `--build-only` (a full llama.cpp build with CUDA, RPC and the
   patches), and adopting it as a farm head.
 - Farm requests through the gateway: plain, streamed, queued, wrong key.
-- The RPC pooling mechanism, by hand, with the worker on the same board over
-  loopback. The numbers are in [docs/pool-mode.md](docs/pool-mode.md).
+- `anyjetson pool up` and `pool down`, with the pool worker started by hand on
+  the same board over loopback. The numbers are in
+  [docs/pool-mode.md](docs/pool-mode.md).
+- `anyjetson job edit` against a real model (Qwen2.5-Coder-7B): six tasks over
+  five files, two at a time, two of them claiming the same file. All six merged
+  on the first attempt with a test gate, and the result ran correctly.
+- `anyjetson job map` with a combining step.
+
+One caveat on those last three: the "two units" were the node's own server and
+the pooled model, both on the one board's GPU. That exercises the software end
+to end. It says nothing about speed across separate boards.
 
 Run against stand-ins only (`tests/`):
 
 - The install decisions for every JetPack generation and board size.
 - Gateway routing, failover and joining with several nodes.
-- The job runner's claims, reruns, fragments and test gate with several
-  workers.
+- The job runner's reruns on stale reads, rejected patches and failing tests.
 
 Not yet run anywhere:
 
 - A full install through the installer on a blank board.
-- The `--role pool-worker` install and `anyjetson pool up` on real boards.
-- `anyjetson job` against a real model.
+- The `--role pool-worker` install.
 - Any Orin or Thor, and JetPack 6 or 7.
-- Two or more real boards in a farm or a pool, and a join over Tailscale.
+- Two or more separate boards in a farm or a pool, and a join over Tailscale.
 
 If you run one of these, please open an issue with the `--check` output and
 what happened.

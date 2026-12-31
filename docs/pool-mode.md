@@ -82,6 +82,10 @@ worker and the head on the same board talking over loopback
 So the mechanism works on this build, the cost of a hop over loopback is about
 5%, and the XavierNX-LLM patches more than pay for it on a Xavier GPU.
 
+`anyjetson pool up` was then run the same way (worker on the same board): the
+pooled model loaded in 25 seconds, registered with the farm, and answered at
+15.1 tokens/second through the farm address.
+
 **Not measured by this project:** two or more separate boards over a real
 switch. For that, see
 [XavierNX-LLM](https://github.com/Ar-Ray-code/XavierNX-LLM), which this mode
