@@ -113,3 +113,19 @@ according to the model's publisher; that was not measured here.
 **Not done:** the installer does not turn this on. It should be a per-model
 setting once quality has been checked on more prompts. See the
 [roadmap](../docs/roadmap.md).
+
+## E5. First `anyjetson bench` run
+
+2026-12-30. The standard test (three prompts, 128 tokens each, temperature 0,
+one warm-up) through the farm gateway, pinned to the node. This measures the
+reference node's own production server, which is a different llama.cpp build
+(`0f8f3d7`, no XavierNX-LLM patches) from the one used in E1 to E4.
+
+| Node | Model | Decode (median) | Low | High | Prompt |
+| --- | --- | --- | --- | --- | --- |
+| nvidia-desktop | Qwen2.5-Coder-7B Q4_K_M | 15.37 | 15.25 | 15.38 | 108.3 |
+| nvidia-desktop | Qwen4-35B-A3B UD-Q3_K_XL | 16.62 | 16.51 | 16.70 | 58.2 |
+
+**Result:** the baseline every later node and setting should be compared with.
+The two builds agree closely with the switch off (15.4 here, 15.7 in E2 for the
+coder model; 16.6 here, 16.4 in E2 for Qwen4).

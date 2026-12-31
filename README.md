@@ -233,6 +233,8 @@ Run on the reference node (AGX Xavier 32 GB, JetPack 5):
   five files, two at a time, two of them claiming the same file. All six merged
   on the first attempt with a test gate, and the result ran correctly.
 - `anyjetson job map` with a combining step.
+- `anyjetson bench`, and draft-and-verify on Qwen4 from the command line
+  ([experiments](experiments/README.md), E4 and E5).
 
 One caveat on those last three: the "two units" were the node's own server and
 the pooled model, both on the one board's GPU. That exercises the software end
