@@ -847,7 +847,10 @@ PY
 }
 
 node_name() {
-  if [[ -n "$NODE_NAME" ]]; then printf '%s' "$NODE_NAME"; else hostname | tr -c 'A-Za-z0-9._-\n' '-' | cut -c1-63; fi
+  local n="$NODE_NAME"
+  # The dash goes last in the set: mid-set, GNU tr reads it as a range and fails.
+  [[ -n "$n" ]] || n="$(hostname 2>/dev/null | tr -c 'A-Za-z0-9._\n-' '-' | cut -c1-63 || true)"
+  printf '%s' "${n:-jetson}"
 }
 
 # The farm gateway: one address in front of every node. Runs on the head.
@@ -882,7 +885,7 @@ me = {"name": os.environ["N_NAME"], "url": os.environ["N_URL"], "key": os.enviro
 old = [n for n in nodes if n["name"] == me["name"]]
 if old:
     me["joined"] = old[0].get("joined", me["joined"])
-nodes = [me] + [n for n in nodes if n["name"] != me["name"]]
+nodes = [me] + [n for n in nodes if n.get("name") and n["name"] != me["name"]]
 json.dump(nodes, open(nodes_path, "w"), indent=1)
 PY
   chown root:"$SVC_USER" "$ETC/gateway.json"; chmod 640 "$ETC/gateway.json"
