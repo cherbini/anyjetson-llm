@@ -215,9 +215,19 @@ def pool_cmd(args):
     build = read_env(os.path.join(ETC, "build.env"))
     if not build.get("BIN_DIR") or not os.path.exists(os.path.join(build["BIN_DIR"], "llama-server")):
         sys.exit("No anyjetson-llm build of llama.cpp on this head. Run the installer with --build-only first.")
-    live = [n for n in workers if n["healthy"]]
+    # Ask each worker directly, now. The gateway's view can be half a minute old,
+    # and a worker that is idle can be probed safely.
+    import socket
+    live = []
+    for n in workers:
+        host, _, wport = n["url"].split("://", 1)[1].rpartition(":")
+        try:
+            socket.create_connection((host, int(wport)), timeout=3).close()
+            live.append(n)
+        except (OSError, ValueError):
+            print("skipping %s: not answering at %s" % (n["name"], n["url"]))
     if not live:
-        sys.exit("No pool worker is up. Check: sudo anyjetson pool status")
+        sys.exit("No pool worker is answering. Check: sudo anyjetson pool status")
     model, ctx, mmproj, lazy = opt(args, "--model"), opt(args, "--ctx"), opt(args, "--mmproj"), "--lazy-load" in args
     if not model.startswith("/"):
         frag = model_fragments().get(model)
