@@ -100,6 +100,9 @@ tokens/second, with full method and raw results.
   anyone on that network segment can reach it. Do not put pool workers on a
   network you do not control.
 - **One pooled model at a time.** `pool up` replaces the one that was running.
+  A worker serves a single connection, so it can belong to one pooled model and
+  one head. While that model is up, `anyjetson status` shows the worker as
+  "in use" and the gateway does not probe it.
 - **The head lends memory too.** While a pooled model is up it holds GPU memory
   on the head, alongside whatever the head's own server has loaded.
   `pool down` gives it back.

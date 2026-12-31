@@ -106,7 +106,7 @@ class GatewayTest(unittest.TestCase):
         with open(self.nodes_file, "w") as f:
             json.dump([{"name": "alpha", "url": self.a.url, "key": "key-a"}], f)
         self.cfg = {"host": "127.0.0.1", "port": 0, "cluster_key": "ck", "join_token": "jt",
-                    "nodes_file": self.nodes_file, "poll_seconds": 0.2, "queue_seconds": 5}
+                    "nodes_file": self.nodes_file, "poll_seconds": 0.2, "queue_seconds": 5, "rpc_probe_seconds": 0.2}
         self.server, self.cluster = gateway.make_server(self.cfg)
         self.gw = "http://127.0.0.1:%d" % self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -265,10 +265,31 @@ class GatewayTest(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(self.chat()[1]["node"], "alpha")
         self.assertEqual(call(self.gw + "/health")[1]["healthy"], 1)
-        listener.close()
-        time.sleep(0.6)
+        # While a pooled model is up, the worker is busy with it and must not be probed.
+        accepted = []
+        listener.settimeout(0.05)
+
+        def drain():
+            try:
+                while True:
+                    accepted.append(listener.accept()[0])
+            except OSError:
+                pass
+        drain()
+        call(self.gw + "/cluster/join", "jt", {"name": "pool", "url": self.b.url, "key": "key-b"})
+        drain()
+        del accepted[:]
+        time.sleep(0.8)
+        drain()
+        self.assertEqual(accepted, [])
         st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
-        self.assertFalse(st["nano-1"]["healthy"])
+        self.assertEqual((st["nano-1"]["healthy"], st["nano-1"]["in_use"]), (True, True))
+        # Pooled model gone and the worker really down: it is probed again and marked down.
+        call(self.gw + "/cluster/leave", "jt", {"name": "pool"})
+        listener.close()
+        time.sleep(0.9)
+        st = {n["name"]: n for n in call(self.gw + "/cluster", "ck")[1]["nodes"]}
+        self.assertEqual((st["nano-1"]["healthy"], st["nano-1"]["in_use"]), (False, False))
 
     def test_leave(self):
         self.join_b()

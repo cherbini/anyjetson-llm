@@ -22,8 +22,9 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 AUTO_MODELS = (None, "", "auto", "default")
+POOL_NODE = "pool"      # the name `anyjetson pool up` registers the pooled model under
 TPS_RE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
 NODE_FIELDS = ("name", "url", "key", "kind", "slots", "board", "mem_gb", "jetpack", "version", "joined")
 
@@ -69,13 +70,15 @@ class Node:
         self.failed = 0
         self.tps = 0.0
         self.last_ok = 0
+        self.in_use = False       # pool worker: currently serving the pooled model
+        self.last_probe = 0.0
 
     def config(self):
         return {f: getattr(self, f) for f in NODE_FIELDS}
 
     def status(self):
         d = {f: getattr(self, f) for f in NODE_FIELDS if f != "key"}
-        d.update(healthy=self.healthy, models=self.models, inflight=self.inflight, served=self.served,
+        d.update(healthy=self.healthy, in_use=self.in_use, models=self.models, inflight=self.inflight, served=self.served,
                  failed=self.failed, tokens_per_second=round(self.tps, 1), last_ok=self.last_ok)
         return d
 
@@ -109,6 +112,10 @@ class Cluster:
             self.nodes[node.name] = node
             self.save()
         self.probe(node)
+        if node.name == POOL_NODE:
+            for other in list(self.nodes.values()):
+                if other.kind == "rpc":
+                    self.probe(other)
         return node
 
     def remove(self, name):
@@ -123,6 +130,18 @@ class Cluster:
         """A node is healthy when /health answers 200; its model list comes from /v1/models."""
         ok, models = False, []
         if node.kind == "rpc":
+            # llama.cpp's RPC worker serves one connection at a time. While the
+            # pooled model holds it, a probe would only time out and sit in the
+            # worker's queue, so a worker in use is taken as up and left alone.
+            with self.cond:
+                pooled = self.nodes.get(POOL_NODE)
+                if pooled is not None and pooled.healthy:
+                    node.healthy, node.in_use, node.last_ok = True, True, int(time.time())
+                    return
+                node.in_use = False
+                if time.time() - node.last_probe < self.cfg.get("rpc_probe_seconds", 30):
+                    return
+                node.last_probe = time.time()
             u = urllib.parse.urlsplit(node.url)
             try:
                 socket.create_connection((u.hostname, u.port or 50052), timeout=3).close()

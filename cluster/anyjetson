@@ -96,7 +96,8 @@ def status():
         if not n["healthy"] and n["last_ok"]:
             state = "DOWN %dm" % ((time.time() - n["last_ok"]) // 60)
         if n.get("kind") == "rpc":
-            print(fmt % (n["name"][:18], state, "-", "-", "-", "-", "(pool worker, lends %s GB)" % (n.get("mem_gb") or "?")))
+            print(fmt % (n["name"][:18], "in use" if n.get("in_use") else state, "-", "-", "-", "-",
+                         "(pool worker, lends %s GB)" % (n.get("mem_gb") or "?")))
             continue
         print(fmt % (n["name"][:18], state, "%d/%d" % (n["inflight"], n["slots"]), n["served"], n["failed"],
                      n["tokens_per_second"] or "-", ", ".join(n["models"]) or "-"))
@@ -192,7 +193,8 @@ def pool_cmd(args):
         if not workers:
             print("No pool workers have joined. On a small board, install with: --role pool-worker --join ... --token ...")
         for n in workers:
-            print("%-18s %-5s %s  lends %s GB" % (n["name"], "up" if n["healthy"] else "DOWN", n["url"], n.get("mem_gb") or "?"))
+            state = "in use" if n.get("in_use") else ("up" if n["healthy"] else "DOWN")
+            print("%-18s %-6s %s  lends %s GB" % (n["name"], state, n["url"], n.get("mem_gb") or "?"))
         pooled = [n for n in nodes if n["name"] == "pool"]
         if pooled:
             print("Pooled model: %s (%s)" % (", ".join(pooled[0]["models"]) or "loading", "up" if pooled[0]["healthy"] else "DOWN"))
