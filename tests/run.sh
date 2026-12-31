@@ -49,6 +49,17 @@ ANYJETSON_FAKE_PORT_BUSY=1 expect xavier \
 if grep -q "photo.service" <<<"$(ANYJETSON_TEST_ROOT="$TMP/xavier" bash ./install.sh --check)"; then
   echo "FAIL xavier: an unrelated service was listed as a conflict"; fail=$((fail+1)); fi
 
+# Power modes: pm NAME CURRENT_ID "id:name id:name ..."
+pm() {
+  local d="$TMP/$1" m
+  mkdir -p "$d/var/lib/nvpmodel"
+  printf 'pmode:%04d\n' "$2" > "$d/var/lib/nvpmodel/status"
+  : > "$d/etc/nvpmodel.conf"
+  for m in $3; do printf '< POWER_MODEL ID=%s NAME=%s >\n' "${m%%:*}" "${m#*:}" >> "$d/etc/nvpmodel.conf"; done
+}
+pm xavier 0 "0:MAXN 1:MODE_10W 2:MODE_15W 3:MODE_30W_ALL 4:MODE_30W_6CORE"
+ANYJETSON_FAKE_PORT_BUSY=1 expect xavier "Power mode         MAXN (already the maximum)"
+
 # 2. Fresh AGX Orin 64 GB on JetPack 6, compiler not installed yet.
 mk orin64 "NVIDIA Jetson AGX Orin Developer Kit" "nvidia,p3737-0000+p3701-0005 nvidia,tegra234" \
    "# R36 (release), REVISION: 4.3, GCID: 1, BOARD: generic, EABI: aarch64, DATE: x" "Ubuntu 22.04.5 LTS" 64300000 12.6
@@ -60,6 +71,17 @@ expect orin64 "Orin, tegra234" "JetPack            6" "sm_87" "Status           
 mk nano8 "NVIDIA Jetson Orin Nano Developer Kit" "nvidia,p3768-0000+p3767-0005 nvidia,tegra234" \
    "# R36 (release), REVISION: 4.3, GCID: 1, BOARD: generic, EABI: aarch64, DATE: x" "Ubuntu 22.04.5 LTS" 7800000 12.6 nvcc
 expect nano8 "Qwen3-4B" "small tier" "2 compile jobs" "Result: READY"
+
+pm nano8 0 "0:15W 1:25W 2:MAXN_SUPER 3:7W"
+expect nano8 "Power mode         15W; an install switches it to MAXN_SUPER"
+EXTRA_ARGS="--power keep" expect nano8 "Power mode         15W (kept; the maximum is MAXN_SUPER)"
+pm orin64 2 "0:MAXN 1:MODE_15W 2:MODE_30W 3:MODE_50W"
+expect orin64 "Power mode         MODE_30W; an install switches it to MAXN"
+# Xavier NX has no MAXN: most watts, then most cores.
+mk xnx "NVIDIA Jetson Xavier NX Developer Kit" "nvidia,p3509-0000+p3668-0001 nvidia,tegra194" \
+   "# R35 (release), REVISION: 6.0, GCID: 1, BOARD: t186ref, EABI: aarch64, DATE: x" "Ubuntu 20.04.6 LTS" 7700000 11.4 nvcc
+pm xnx 2 "0:MODE_15W_2CORE 1:MODE_15W_4CORE 2:MODE_15W_6CORE 3:MODE_10W_2CORE 6:MODE_20W_2CORE 7:MODE_20W_4CORE 8:MODE_20W_6CORE"
+expect xnx "Power mode         MODE_15W_6CORE; an install switches it to MODE_20W_6CORE" "Status             reference"
 
 # 4. Orin NX 16 GB on JetPack 5.
 mk nx16 "NVIDIA Orin NX Developer Kit" "nvidia,p3509-0000+p3767-0000 nvidia,tegra234" \

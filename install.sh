@@ -37,8 +37,10 @@ PORT=8090
 MODEL_OVERRIDE=""
 JOBS=""
 CACHE_GUARD="auto"      # auto | on | off
+POWER="max"             # max | keep
 SKIP_MODEL=0
 PURGE=0
+POWER_PENDING=0
 
 usage() {
   cat <<EOF
@@ -54,6 +56,7 @@ Usage: install.sh [options]
   --model TIER          Force a model tier: xl | large | medium | small | tiny.
   --port N              Port for the model server (default 8090).
   --jobs N              Parallel compile jobs (default: chosen from the node's memory).
+  --power MODE          max | keep. Switch the board to its highest power mode (default max).
   --cache-guard MODE    auto | on | off. The Tegra page-cache workaround (default auto: on for JetPack 5).
   --skip-model          Install everything but do not download a model.
   --uninstall           Stop and remove the services and $PREFIX. Add --purge to delete the models too.
@@ -72,6 +75,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL_OVERRIDE="${2:?--model needs a tier}"; shift ;;
     --port) PORT="${2:?--port needs a number}"; shift ;;
     --jobs) JOBS="${2:?--jobs needs a number}"; shift ;;
+    --power) POWER="${2:?--power needs max or keep}"; shift ;;
     --cache-guard) CACHE_GUARD="${2:?--cache-guard needs auto, on or off}"; shift ;;
     --skip-model) SKIP_MODEL=1 ;;
     --uninstall) MODE="uninstall" ;;
@@ -86,6 +90,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port must be a number" >&2; exit 2; }
+case "$POWER" in max|keep) ;; *) echo "--power must be max or keep" >&2; exit 2 ;; esac
 case "$CACHE_GUARD" in auto|on|off) ;; *) echo "--cache-guard must be auto, on or off" >&2; exit 2 ;; esac
 
 # ---- small helpers -------------------------------------------------------------------
@@ -212,14 +217,39 @@ detect_storage() {
   return 0
 }
 
+# Power modes come from /etc/nvpmodel.conf, whose IDs differ per board. The
+# highest is MAXN_SUPER, then MAXN; boards with neither (Xavier NX) get the
+# mode with the most watts, then the most cores.
 detect_power() {
-  POWER_MODE="not read"
-  in_test && { POWER_MODE="${ANYJETSON_FAKE_POWER:-not read}"; return 0; }
-  if have nvpmodel && [[ $EUID -eq 0 ]]; then
-    POWER_MODE="$(nvpmodel -q 2>/dev/null | sed -n 's/^NV Power Mode: //p' | head -1 || true)"
-    [[ -n "$POWER_MODE" ]] || POWER_MODE="not read"
-  elif have nvpmodel; then
-    POWER_MODE="not read (needs root)"
+  POWER_NOW_ID=""; POWER_NOW="not read"; POWER_MAX_ID=""; POWER_MAX=""
+  local conf="$R/etc/nvpmodel.conf" status="$R/var/lib/nvpmodel/status" modes=""
+  [[ -r "$conf" ]] && modes="$(sed -n 's/^< POWER_MODEL ID=\([0-9]\+\) NAME=\([A-Za-z0-9_]\+\) >.*/\1 \2/p' "$conf")"
+  if [[ -n "$modes" ]]; then
+    local best
+    best="$(awk '
+      { id=$1; name=$2; score=0
+        if (name == "MAXN_SUPER") score = 3000000
+        else if (name == "MAXN") score = 2000000
+        else {
+          w=0; c=0
+          if (match(name, /[0-9]+W/))    w = substr(name, RSTART, RLENGTH-1) + 0
+          if (match(name, /[0-9]+CORE/)) c = substr(name, RSTART, RLENGTH-4) + 0
+          if (name ~ /_ALL/) c = 99
+          score = w * 1000 + c
+        }
+        if (score > top) { top=score; out=id " " name }
+      }
+      END { print out }' <<<"$modes")"
+    POWER_MAX_ID="${best%% *}"; POWER_MAX="${best#* }"
+  fi
+  if [[ -r "$status" ]]; then
+    POWER_NOW_ID="$(sed -n 's/^pmode:0*\([0-9]\)/\1/p' "$status" | head -1 || true)"
+  elif ! in_test && have nvpmodel && [[ $EUID -eq 0 ]]; then
+    POWER_NOW_ID="$(nvpmodel -q 2>/dev/null | sed -n '2p' | tr -dc '0-9' || true)"
+  fi
+  if [[ -n "$POWER_NOW_ID" && -n "$modes" ]]; then
+    POWER_NOW="$(awk -v id="$POWER_NOW_ID" '$1 == id {print $2}' <<<"$modes")"
+    [[ -n "$POWER_NOW" ]] || POWER_NOW="mode $POWER_NOW_ID"
   fi
   return 0
 }
@@ -387,7 +417,15 @@ report() {
     *)         row "CUDA" "not found" ;;
   esac
   if [[ -n "$CUDA_ARCH" ]]; then row "GPU target" "sm_$CUDA_ARCH"; else row "GPU target" "detected at build time"; fi
-  row "Power mode" "$POWER_MODE"
+  if [[ -z "$POWER_MAX" ]]; then
+    row "Power mode" "$POWER_NOW (no mode list found; it will be left as it is)"
+  elif [[ "$POWER_NOW_ID" == "$POWER_MAX_ID" ]]; then
+    row "Power mode" "$POWER_NOW (already the maximum)"
+  elif [[ "$POWER" == "keep" ]]; then
+    row "Power mode" "$POWER_NOW (kept; the maximum is $POWER_MAX)"
+  else
+    row "Power mode" "$POWER_NOW; an install switches it to $POWER_MAX"
+  fi
   if ! in_test; then
     row "Network" "${NET_IP:-no default route}$( (( HAVE_TAILSCALE )) && printf ', Tailscale %s' "${TS_IP:-installed, not connected}")"
   fi
@@ -471,6 +509,22 @@ do_wipe() {
   sleep 2
   if [[ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null | head -1 || true)" ]]; then
     die "Port $PORT is still in use by something this installer does not manage. Free it, or pick another with --port."
+  fi
+}
+
+set_power() {
+  [[ "$POWER" == "max" && -n "$POWER_MAX_ID" && "$POWER_NOW_ID" != "$POWER_MAX_ID" ]] || return 0
+  have nvpmodel || { warn "nvpmodel not found; leaving the power mode as it is."; return 0; }
+  step "Switching the power mode to $POWER_MAX"
+  # Some boards need a reboot for this and ask on the terminal; answer no and report it.
+  nvpmodel -m "$POWER_MAX_ID" </dev/null >/dev/null 2>&1 || true
+  local now
+  now="$(nvpmodel -q 2>/dev/null | sed -n '2p' | tr -dc '0-9' || true)"
+  if [[ "$now" == "$POWER_MAX_ID" ]]; then
+    say "power mode is now $POWER_MAX"
+  else
+    POWER_PENDING=1
+    warn "this board needs a reboot to change power mode. After the install, run: sudo nvpmodel -m $POWER_MAX_ID"
   fi
 }
 
@@ -776,6 +830,7 @@ do_install() {
     do_wipe
   fi
   mkdir -p "$DATA_DIR/logs" "$PREFIX"
+  set_power
   install_packages
   locate_repo
   build_llama
@@ -788,6 +843,7 @@ do_install() {
   say "API:        http://$ip:$PORT/v1   (OpenAI-compatible)"
   say "API key:    sudo cat $ETC/llama-server.env"
   say "Logs:       journalctl -u $UNIT_SERVER -f"
+  if (( POWER_PENDING )); then say "Power mode: still $POWER_NOW. Run 'sudo nvpmodel -m $POWER_MAX_ID' and reboot for $POWER_MAX."; fi
 }
 
 main() {

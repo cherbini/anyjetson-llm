@@ -66,6 +66,13 @@ The installer keeps to its own footprint: a build-and-models folder on the
 roomiest disk, `/etc/anyjetson`, a service user `anyjetson`, and two systemd
 units. `--uninstall` removes them; add `--purge` to delete the models too.
 
+## Power mode
+
+The install switches the board to its highest power mode: `MAXN_SUPER` where it
+exists, then `MAXN`, otherwise the mode with the most watts and cores. Pass
+`--power keep` to leave it alone. Some boards need a reboot for the change; the
+installer says so instead of rebooting.
+
 ## What is on the Jetson afterwards
 
 - `anyjetson-llama.service`: `llama-server` in router mode, OpenAI-compatible,
