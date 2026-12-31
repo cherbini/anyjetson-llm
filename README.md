@@ -1,5 +1,10 @@
 # anyjetson-llm
 
+<p align="center">
+  <img src="docs/banner.jpg" alt="Grendel's mother, dagger raised, over the fallen Beowulf" width="380"><br>
+  <sub>Beowulf and Grendel's mother. J. R. Skelton, from <i>Stories of Beowulf</i> (1908). Public domain.</sub>
+</p>
+
 One command that turns an NVIDIA Jetson into a local LLM server, and a second
 that joins Jetsons into a farm behind one address. Native llama.cpp, open
 weights, your own hardware.
@@ -18,6 +23,11 @@ on real hardware is listed under [Tested](#tested).
 | Jetsons at different sites | farm mode over Tailscale | [docs/remote-nodes.md](docs/remote-nodes.md) |
 | Small boards that cannot hold the model | pool mode | [docs/pool-mode.md](docs/pool-mode.md) |
 | One project for the whole farm | `anyjetson job` | [docs/jobs.md](docs/jobs.md) |
+
+A cluster of ordinary machines acting as one strong one has been called a
+Beowulf cluster since 1994, after the hero with the strength of thirty men in
+his grip. The picture is the fight that fits pool mode: the borrowed sword has
+failed, and what wins is a blade no single man could lift.
 
 ## Local by design
 

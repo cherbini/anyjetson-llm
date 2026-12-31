@@ -46,6 +46,20 @@ where it shows.
 - **Node-aware queueing.** The gateway already records each node's measured
   tokens per second. Use it: when two nodes are free, prefer the faster one.
 
+## Resilience
+
+- **A standby head ("Wiglaf").** The farm survives losing any worker, but every
+  request goes through one head. If the head goes down the whole farm is
+  unreachable, though every other board is fine. A second node should hold a
+  copy of the head's state (the node list, the farm key and the join token) and
+  take over the farm address when the head stops answering. Named for the one
+  companion who stood by Beowulf against the dragon when the rest ran: the poem
+  ends by warning what happens to a people who relied on a single hero.
+  Open questions: how clients find the standby (a shared address, or a list of
+  two), and how the two heads avoid both believing they are in charge.
+- **Head state backup.** Short of a standby: a command that saves and restores
+  the head's state, so a replacement head can be brought up by hand.
+
 ## Trust
 
 - **Spot-check outside nodes.** For a job that runs partly on someone else's

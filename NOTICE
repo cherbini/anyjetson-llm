@@ -20,3 +20,10 @@ llama.cpp
 Qwen models
   https://huggingface.co/Qwen, quantized files from https://huggingface.co/unsloth
   Apache License 2.0. Downloaded from Hugging Face at install time.
+
+Banner image (docs/banner.jpg)
+  "The blows of the Water Witch were all in vain", an illustration of Grendel's
+  mother and Beowulf by J. R. Skelton, from H. E. Marshall, Stories of Beowulf
+  (T.C. & E.C. Jack, 1908). Public domain. Taken from Wikimedia Commons, file
+  "Stories of Beowulf water witch trying to stab beowulf.jpg". Not covered by
+  this project's Apache license; it needs none.
