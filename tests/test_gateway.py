@@ -240,6 +240,16 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual((node["inflight"], node["served"]), (0, 1))
         self.assertEqual(node["tokens_per_second"], 12.5)
 
+    def test_only_private_machines_can_be_nodes(self):
+        for url in ("http://8.8.8.8:8090", "https://api.openai.com", "http://1.1.1.1"):
+            code, d, _ = call(self.gw + "/cluster/join", "jt", {"name": "cloud", "url": url, "key": "k"})
+            self.assertEqual((code, d["error"]["type"]), (400, "public_address"), url)
+        self.assertEqual(len(self.cluster.nodes), 1)
+        for host in ("127.0.0.1", "192.168.1.175", "10.0.0.7", "100.104.233.123", "172.16.5.5"):
+            self.assertTrue(gateway.is_private_host(host), host)
+        for host in ("8.8.8.8", "100.128.0.1", "172.32.0.1", "no-such-host.invalid"):
+            self.assertFalse(gateway.is_private_host(host), host)
+
     def test_leave(self):
         self.join_b()
         self.assertTrue(call(self.gw + "/cluster/leave", "jt", {"name": "bravo"})[1]["ok"])

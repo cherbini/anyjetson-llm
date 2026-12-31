@@ -3,6 +3,11 @@
 
   sudo anyjetson status         nodes, their models and load
   sudo anyjetson join-command   the command a new Jetson runs to join this head
+  sudo anyjetson model list     models this node serves
+  sudo anyjetson model add SRC [--model-name N] [--ctx N] [--mmproj SRC] [--sha256 HEX] [--lazy-load]
+                                add any GGUF: an https link, a Hugging Face path
+                                (owner/repo/file.gguf) or a local /path/file.gguf
+  sudo anyjetson model remove NAME [--delete-files]
 
 Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
 """
@@ -95,12 +100,70 @@ def join_command():
         REPO_RAW, my_address(), cfg.get("port", 8900), cfg["join_token"]))
 
 
+def model_dir():
+    return os.path.join(ETC, "models.d")
+
+
+def model_fragments():
+    d = model_dir()
+    if not os.path.isdir(d):
+        return {}
+    return {f[:-4]: os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".ini") and f != "_defaults.ini"}
+
+
+def model_cmd(args):
+    node = read_env(os.path.join(ETC, "node.env"))
+    if not node:
+        sys.exit("anyjetson-llm is not installed on this machine.")
+    if node.get("ADOPTED") == "1":
+        sys.exit("This node's model server was adopted, not installed by anyjetson-llm, so its models are "
+                 "managed where they always were (its own models.ini).")
+    sub = args[0] if args else "list"
+    if sub == "list":
+        frags = model_fragments()
+        if not frags:
+            print("No models yet. Add one: sudo anyjetson model add owner/repo/file.gguf")
+        for name, path in frags.items():
+            lines = dict(l.split(" = ", 1) for l in open(path).read().splitlines() if " = " in l)
+            print("%-28s ctx %-6s %s%s" % (name, lines.get("c", "?"), os.path.basename(lines.get("model", "?")),
+                                           "  +vision" if "mmproj" in lines else ""))
+    elif sub == "add" and len(args) >= 2:
+        installer = "/opt/anyjetson/repo/install.sh"
+        if not os.path.exists(installer):
+            sys.exit("Installer copy not found. Run the install command again with: --gguf %s" % args[1])
+        os.execvp("bash", ["bash", installer, "--gguf"] + args[1:])
+    elif sub == "remove" and len(args) >= 2:
+        name = args[1]
+        frags = model_fragments()
+        if name not in frags:
+            sys.exit("No model named %s. Try: sudo anyjetson model list" % name)
+        os.remove(frags[name])
+        parts = ["version = 1\n\n", open(os.path.join(model_dir(), "_defaults.ini")).read()]
+        for _, path in sorted(model_fragments().items()):
+            parts.append("\n" + open(path).read())
+        with open(os.path.join(ETC, "models.ini"), "w") as f:
+            f.write("".join(parts))
+        files = os.path.join(node.get("DATA_DIR", ""), "models", name)
+        if "--delete-files" in args and node.get("DATA_DIR") and os.path.isdir(files) and "/" not in name and name not in (".", ".."):
+            import shutil
+            shutil.rmtree(files)
+            print("deleted %s" % files)
+        elif os.path.isdir(files):
+            print("kept the files in %s (add --delete-files to remove them)" % files)
+        subprocess.run(["systemctl", "restart", "anyjetson-llama.service"], check=False)
+        print("removed %s" % name)
+    else:
+        sys.exit(__doc__.strip())
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     if cmd == "status":
         status()
     elif cmd == "join-command":
         join_command()
+    elif cmd == "model":
+        model_cmd(sys.argv[2:])
     else:
         sys.exit(__doc__.strip())
 

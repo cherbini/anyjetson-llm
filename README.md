@@ -1,12 +1,25 @@
 # anyjetson-llm
 
-One command that turns an NVIDIA Jetson into a local Qwen server, on native
-llama.cpp. It reads the board, JetPack, memory and disks, then picks the build
-flags and the largest Qwen that fits.
+One command that turns an NVIDIA Jetson into a local LLM server, and a second
+that joins Jetsons into a farm behind one address. Native llama.cpp, open
+weights, your own hardware.
 
-**Status: 0.2, single node and farm mode.** Farm mode puts many Jetsons behind
-one address. Pool mode (one model split across Jetsons) is next. See
-[Roadmap](#roadmap).
+It reads the board, JetPack, memory and disks, picks the build flags, and
+installs the largest Qwen that fits, or any GGUF model you point it at.
+
+**Status: 0.3.** Single node and farm mode work. Pool mode (one model split
+across Jetsons) is next. See [Roadmap](#roadmap).
+
+## Local by design
+
+- **Open weights only.** Models are GGUF files that run on the node's own GPU.
+- **No cloud fallback.** Nothing here calls a hosted model, and there is no
+  setting that makes it.
+- **The farm is closed.** The gateway only accepts nodes on a private network
+  (LAN or Tailscale) that hold your join token. It refuses to register a public
+  address, so a hosted API cannot be slipped in as a "node".
+- **Pooling, not renting.** More capacity comes from adding boards, yours or a
+  friend's.
 
 ## Install
 
@@ -54,6 +67,40 @@ Chosen from the memory the board reports:
 
 Every file is checked against a pinned sha256. Force a tier with
 `--model xl|large|medium|small|tiny`.
+
+## Any GGUF model
+
+Qwen is the default, not a requirement. Point the installer at any GGUF:
+
+```bash
+# a Hugging Face path: owner/repo/file.gguf
+... | sudo bash -s -- --gguf owner/repo/Some-Model-Q4_K_M.gguf
+
+# a direct link, a vision projector, a name and a context size
+... | sudo bash -s -- --gguf https://example.com/model.gguf --mmproj https://example.com/mmproj.gguf \
+      --model-name mymodel --ctx 16384
+
+# a file already on the Jetson
+... | sudo bash -s -- --gguf /data/models/model.gguf
+```
+
+Multi-part files (`-00001-of-0000N.gguf`) are fetched whole. Pass `--sha256`
+to pin the checksum; without it the installer prints the checksum it got. A
+download that is not a GGUF file is rejected.
+
+Models add up. On an installed node:
+
+```bash
+sudo anyjetson model add owner/repo/Another-Model-Q4_K_M.gguf
+sudo anyjetson model list
+sudo anyjetson model remove another-model-q4_k_m --delete-files
+```
+
+One model is loaded at a time; asking for another swaps it in. In a farm, a
+node's new model shows up at the farm address within seconds.
+
+A custom model is not checked against the board's memory. If it does not fit,
+the self-test fails and says so.
 
 ## Farm mode
 
@@ -140,7 +187,8 @@ installer says so instead of rebooting.
 2. **Farm mode** (this version).
 3. **Pool mode**: one model split across nodes on the same wired network using
    llama.cpp RPC, for boards too small to hold the model alone.
-4. **Prebuilt binaries** per JetPack, to skip the compile.
+4. **Prebuilt binaries** per JetPack, to skip the compile. `--build-only`
+   already produces them on a board without starting anything.
 
 ## Credit
 

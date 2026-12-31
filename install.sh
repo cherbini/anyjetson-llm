@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 REPO_URL="https://github.com/cherbini/anyjetson-llm"
 LLAMA_REPO="https://github.com/ggml-org/llama.cpp.git"
 # The commit the XavierNX-LLM patches apply to. Every node of a cluster must run
@@ -50,6 +50,12 @@ GW_PORT=8900
 ADOPT_URL=""            # head only: front an existing llama-server instead of installing one
 ADOPT_KEY_FILE=""
 NODE_NAME=""
+GGUF_SRC=""             # any GGUF: https link, Hugging Face path, or local file
+MMPROJ_SRC=""
+MODEL_NAME=""
+CTX_OVERRIDE=""
+SHA_OVERRIDE=""
+LAZY_LOAD=0
 
 usage() {
   cat <<EOF
@@ -62,7 +68,18 @@ Usage: install.sh [options]
                         Lists what will be stopped or removed and asks for the hostname.
   --confirm-wipe NAME   Non-interactive form of that confirmation (NAME must be the hostname).
   --data-dir DIR        Where llama.cpp and the models go (default: the disk with the most room).
-  --model TIER          Force a model tier: xl | large | medium | small | tiny.
+  --model TIER          Force a built-in Qwen tier: xl | large | medium | small | tiny.
+
+Any open GGUF model in place of the built-in Qwen (run again to add another):
+  --gguf SRC            An https link, a Hugging Face path (owner/repo/file.gguf), or a local
+                        /path/file.gguf. Multi-part files (-00001-of-0000N) are fetched whole.
+  --mmproj SRC          The matching vision projector, if the model has one.
+  --model-name NAME     The name clients ask for (default: taken from the file name).
+  --ctx N               Context size in tokens (default 8192).
+  --sha256 HEX          Expected checksum of the GGUF (first part, for multi-part files).
+  --lazy-load           Keep on-disk tables on disk (needed by Qwen4-style files).
+
+  --build-only          Build llama.cpp with CUDA and RPC and stop. No model, no services.
   --port N              Port for the model server (default 8090).
   --jobs N              Parallel compile jobs (default: chosen from the node's memory).
   --power MODE          max | keep. Switch the board to its highest power mode (default max).
@@ -98,6 +115,13 @@ while [[ $# -gt 0 ]]; do
     --power) POWER="${2:?--power needs max or keep}"; shift ;;
     --cache-guard) CACHE_GUARD="${2:?--cache-guard needs auto, on or off}"; shift ;;
     --skip-model) SKIP_MODEL=1 ;;
+    --gguf) GGUF_SRC="${2:?--gguf needs a link or path}"; shift ;;
+    --mmproj) MMPROJ_SRC="${2:?--mmproj needs a link or path}"; shift ;;
+    --model-name) MODEL_NAME="${2:?--model-name needs a name}"; shift ;;
+    --ctx) CTX_OVERRIDE="${2:?--ctx needs a number}"; shift ;;
+    --sha256) SHA_OVERRIDE="${2:?--sha256 needs a checksum}"; shift ;;
+    --lazy-load) LAZY_LOAD=1 ;;
+    --build-only) MODE="build" ;;
     --uninstall) MODE="uninstall" ;;
     --purge) PURGE=1 ;;
     --role) ROLE="${2:?--role needs head or single}"; shift ;;
@@ -125,6 +149,11 @@ if [[ -n "$ADOPT_URL" ]]; then
   [[ "$ADOPT_URL" =~ ^http://[^/]+$ ]] || { echo "--adopt-existing must look like http://127.0.0.1:8090" >&2; exit 2; }
 fi
 [[ -z "$NODE_NAME" || "$NODE_NAME" =~ ^[A-Za-z0-9._-]{1,63}$ ]] || { echo "--name may use letters, digits, dot, dash and underscore." >&2; exit 2; }
+[[ -z "$CTX_OVERRIDE" || "$CTX_OVERRIDE" =~ ^[0-9]+$ ]] || { echo "--ctx must be a number" >&2; exit 2; }
+[[ -z "$SHA_OVERRIDE" || "$SHA_OVERRIDE" =~ ^[0-9a-f]{64}$ ]] || { echo "--sha256 must be 64 hex characters" >&2; exit 2; }
+[[ -z "$MODEL_NAME" || "$MODEL_NAME" =~ ^[A-Za-z0-9._-]{1,63}$ ]] || { echo "--model-name may use letters, digits, dot, dash and underscore." >&2; exit 2; }
+if [[ -z "$GGUF_SRC" && -n "$MMPROJ_SRC$MODEL_NAME$SHA_OVERRIDE" ]]; then echo "--mmproj, --model-name and --sha256 go with --gguf." >&2; exit 2; fi
+if [[ -n "$GGUF_SRC" && -n "$MODEL_OVERRIDE" ]]; then echo "Use --gguf or --model, not both." >&2; exit 2; fi
 case "$POWER" in max|keep) ;; *) echo "--power must be max or keep" >&2; exit 2 ;; esac
 case "$CACHE_GUARD" in auto|on|off) ;; *) echo "--cache-guard must be auto, on or off" >&2; exit 2 ;; esac
 
@@ -338,7 +367,51 @@ HF_Q4="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c64
 Q4_TABLE="$HF_Q4/UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf|419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4|11520258240|Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf"
 Q4_MMPROJ="$HF_Q4/mmproj-F16.gguf|3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6|899283200|mmproj-F16.gguf"
 
+# Turns what the user gave --gguf into a link or a local path.
+resolve_src() {
+  local s="$1" owner rest
+  case "$s" in
+    http://*|https://*|/*) printf '%s' "$s" ;;
+    */*/*.gguf)
+      owner="${s%%/*}"; rest="${s#*/}"
+      printf 'https://huggingface.co/%s/%s/resolve/main/%s' "$owner" "${rest%%/*}" "${rest#*/}" ;;
+    *) return 1 ;;
+  esac
+}
+
+custom_model_plan() {
+  local url name base total n i part
+  url="$(resolve_src "$GGUF_SRC")" \
+    || die "--gguf must be an https link, a Hugging Face path like owner/repo/file.gguf, or a local /path/file.gguf."
+  name="$(basename "${url%%\?*}")"
+  [[ "$name" == *.gguf ]] || die "--gguf must point at a .gguf file."
+  MODEL_TIER="custom"; MODEL_MAIN="$name"; MODEL_CTX="${CTX_OVERRIDE:-8192}"; MODEL_LAZY="$LAZY_LOAD"; MODEL_MMPROJ=""
+  MODEL_LABEL="$name (your own GGUF)"
+  MODEL_NOTE="not checked against this board's memory; if it does not fit, the self-test says so"
+  MODEL_FILES=()
+  base="${name%.gguf}"
+  if [[ "$name" =~ ^(.*)-00001-of-([0-9]{5})\.gguf$ ]]; then
+    base="${BASH_REMATCH[1]}"; total="${BASH_REMATCH[2]}"; n=$(( 10#$total ))
+    for (( i = 1; i <= n; i++ )); do
+      part="$(printf '%s-%05d-of-%s.gguf' "$base" "$i" "$total")"
+      if (( i == 1 )); then MODEL_FILES+=("${url%/*}/$part|${SHA_OVERRIDE:--}|0|$part")
+      else MODEL_FILES+=("${url%/*}/$part|-|0|$part"); fi
+    done
+  else
+    MODEL_FILES=("$url|${SHA_OVERRIDE:--}|0|$name")
+  fi
+  if [[ -n "$MMPROJ_SRC" ]]; then
+    url="$(resolve_src "$MMPROJ_SRC")" || die "--mmproj must be a link, a Hugging Face path or a local path."
+    MODEL_MMPROJ="$(basename "${url%%\?*}")"
+    MODEL_FILES+=("$url|-|0|$MODEL_MMPROJ")
+  fi
+  MODEL_ID="$MODEL_NAME"
+  [[ -n "$MODEL_ID" ]] || MODEL_ID="$(printf '%s' "$base" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._\n-' '-' | cut -c1-63)"
+  MODEL_BYTES=0
+}
+
 model_plan() {
+  if [[ -n "$GGUF_SRC" ]]; then custom_model_plan; return 0; fi
   local tier="$MODEL_OVERRIDE"
   if [[ -z "$tier" ]]; then
     if   (( MEM_GB >= 56 )); then tier="xl"
@@ -380,6 +453,7 @@ model_plan() {
       MODEL_NOTE="smallest Qwen; meant for 4 GB boards" ;;
     *) die "Unknown model tier '$tier' (use xl, large, medium, small or tiny)." ;;
   esac
+  [[ -z "$CTX_OVERRIDE" ]] || MODEL_CTX="$CTX_OVERRIDE"
   MODEL_BYTES=0
   local e b
   for e in "${MODEL_FILES[@]}"; do IFS='|' read -r _ _ b _ <<<"$e"; MODEL_BYTES=$(( MODEL_BYTES + b )); done
@@ -476,7 +550,11 @@ report() {
     if (( SKIP_MODEL )); then
       row "Model" "none (--skip-model)"
     else
-      row "Model" "$MODEL_LABEL ($MODEL_TIER tier, $(gb "$MODEL_BYTES") GB download)"
+      if [[ "$MODEL_TIER" == "custom" ]]; then
+        row "Model" "$MODEL_LABEL, served as '$MODEL_ID', context $MODEL_CTX"
+      else
+        row "Model" "$MODEL_LABEL ($MODEL_TIER tier, $(gb "$MODEL_BYTES") GB download)"
+      fi
       [[ -n "$MODEL_NOTE" ]] && row "" "$MODEL_NOTE"
     fi
     row "Serve on" "port $PORT, with an API key"
@@ -582,7 +660,14 @@ install_packages() {
 
   CMAKE="cmake"
   local v=""
-  have cmake || apt-get install -y --no-install-recommends cmake >/dev/null 2>&1 || true
+  if ! have cmake; then
+    # Only take the packaged CMake when it is new enough (Ubuntu 20.04's is not).
+    local cand
+    cand="$(apt-cache policy cmake 2>/dev/null | sed -n 's/^ *Candidate: \([0-9.]\+\).*/\1/p' | head -1 || true)"
+    if [[ -n "$cand" ]] && ver_ge "$cand" "3.18"; then
+      apt-get install -y --no-install-recommends cmake >/dev/null 2>&1 || true
+    fi
+  fi
   have cmake && v="$(cmake --version | sed -n '1s/.* \([0-9.]\+\).*/\1/p')"
   if [[ -z "$v" ]] || ! ver_ge "$v" "3.18"; then
     # Ubuntu 20.04 (JetPack 5) ships CMake 3.16; llama.cpp's CUDA build needs 3.18.
@@ -663,19 +748,34 @@ build_llama() {
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
 fetch_file() {
-  local url="$1" sha="$2" bytes="$3" dest="$4" try
-  if [[ -f "$dest" && "$(stat -c %s "$dest")" == "$bytes" && "$(sha_of "$dest")" == "$sha" ]]; then
-    say "have $(basename "$dest")"
+  local url="$1" sha="$2" bytes="$3" dest="$4" try got
+  if [[ "$url" == /* ]]; then
+    [[ -r "$url" ]] || die "Cannot read the local model file $url."
+    ln -sfn "$url" "$dest"
+    say "using $url"
     return 0
   fi
-  say "downloading $(basename "$dest") ($(gb "$bytes") GB)"
+  if [[ -f "$dest" ]]; then
+    if [[ "$sha" == "-" ]]; then say "have $(basename "$dest")"; return 0; fi
+    if [[ "$(stat -c %s "$dest")" == "$bytes" || "$bytes" == "0" ]] && [[ "$(sha_of "$dest")" == "$sha" ]]; then
+      say "have $(basename "$dest")"; return 0
+    fi
+  fi
+  if (( bytes > 0 )); then say "downloading $(basename "$dest") ($(gb "$bytes") GB)"
+  else say "downloading $(basename "$dest")"; fi
   for try in 1 2 3 4 5; do
     curl -fL --retry 3 --retry-delay 10 -C - -sS -o "$dest.part" "$url" && break
     [[ $try -eq 5 ]] && die "Download failed after 5 attempts: $url"
     say "retry $try"; sleep 20
   done
-  say "verifying $(basename "$dest")"
-  [[ "$(sha_of "$dest.part")" == "$sha" ]] || die "Checksum mismatch for $(basename "$dest"). The partial file is at $dest.part"
+  # A wrong link often returns a small web page, not a model.
+  [[ "$(head -c 4 "$dest.part")" == "GGUF" ]] || die "$(basename "$dest") is not a GGUF file. Check the link. The download is at $dest.part"
+  got="$(sha_of "$dest.part")"
+  if [[ "$sha" == "-" ]]; then
+    say "sha256 $got  (no expected checksum was given)"
+  else
+    [[ "$got" == "$sha" ]] || die "Checksum mismatch for $(basename "$dest"). The partial file is at $dest.part"
+  fi
   mv "$dest.part" "$dest"
 }
 
@@ -712,17 +812,32 @@ write_config() {
   fi
   chown root:"$SVC_USER" "$ETC/llama-server.env"; chmod 640 "$ETC/llama-server.env"
 
+  # One fragment per model in models.d, so running the installer again with
+  # --gguf adds a model next to the ones already there.
+  mkdir -p "$ETC/models.d"
   {
-    printf 'version = 1\n\n; Written by anyjetson-llm %s. Context is pinned on purpose: letting the\n' "$VERSION"
-    printf '; server pick it can spill the model onto the CPU.\n\n[*]\nn-gpu-layers = 999\nparallel = 1\njinja = true\n'
+    printf '; Written by anyjetson-llm %s. Context is pinned on purpose: letting the\n' "$VERSION"
+    printf '; server pick it can spill the model onto the CPU.\n[*]\nn-gpu-layers = 999\nparallel = 1\njinja = true\n'
     printf '; give the memory back after 15 idle minutes; the next message reloads the model\nsleep-idle-seconds = 900\n'
-    if (( ! SKIP_MODEL )); then
-      printf '\n[%s]\nmodel = %s\n' "$MODEL_ID" "$DATA_DIR/models/$MODEL_ID/$MODEL_MAIN"
+  } > "$ETC/models.d/_defaults.ini"
+  if (( ! SKIP_MODEL )); then
+    {
+      printf '[%s]\nmodel = %s\n' "$MODEL_ID" "$DATA_DIR/models/$MODEL_ID/$MODEL_MAIN"
       [[ -n "$MODEL_MMPROJ" ]] && printf 'mmproj = %s\n' "$DATA_DIR/models/$MODEL_ID/$MODEL_MMPROJ"
       printf 'c = %s\n' "$MODEL_CTX"
       # Qwen4's second file is an n-gram table that must stay on disk.
       (( MODEL_LAZY )) && printf 'load-mode = mmap\nlazy-mode = on\n'
-    fi
+      true
+    } > "$ETC/models.d/$MODEL_ID.ini"
+  fi
+  {
+    printf 'version = 1\n\n'
+    cat "$ETC/models.d/_defaults.ini"
+    local frag
+    for frag in "$ETC"/models.d/*.ini; do
+      [[ "$(basename "$frag")" == "_defaults.ini" ]] && continue
+      printf '\n'; cat "$frag"
+    done
   } > "$ETC/models.ini"
 
   local memdir="MemoryLimit" guard_lines=""
@@ -1007,6 +1122,23 @@ do_uninstall() {
   say "done"
 }
 
+# --build-only: compile llama.cpp (CUDA, RPC, the XavierNX-LLM patches) and stop.
+# Starts nothing and stops nothing, so it is safe beside a server that is running.
+do_build_only() {
+  need_root
+  SKIP_MODEL=1
+  detect_all
+  report
+  (( ${#BLOCKERS[@]} )) && die "This Jetson is not ready for a build. See 'Cannot install yet' above."
+  mkdir -p "$DATA_DIR/logs" "$PREFIX"
+  install_packages
+  locate_repo
+  build_llama
+  step "Done"
+  say "Binaries: $DATA_DIR/build/bin (llama-server, ggml-rpc-server)"
+  say "Nothing was started and no existing service was touched."
+}
+
 do_install() {
   need_root
   detect_all
@@ -1041,6 +1173,7 @@ main() {
   case "$MODE" in
     check) detect_all; report ;;
     uninstall) do_uninstall ;;
+    build) do_build_only ;;
     install) if [[ -n "$ADOPT_URL" ]]; then do_adopt_head; else do_install; fi ;;
   esac
 }

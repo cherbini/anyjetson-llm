@@ -12,18 +12,40 @@ Copyright 2026 John Cherbini. Licensed under the Apache License, Version 2.0.
 import argparse
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 AUTO_MODELS = (None, "", "auto", "default")
 TPS_RE = re.compile(rb'"predicted_per_second"\s*:\s*([0-9.]+)')
 NODE_FIELDS = ("name", "url", "key", "slots", "board", "mem_gb", "jetpack", "version", "joined")
+
+
+TAILNET = ipaddress.ip_network("100.64.0.0/10")   # Tailscale and other carrier-grade NAT space
+
+
+def is_private_host(host):
+    """True when every address the host resolves to is on a private network.
+
+    The farm is for machines you run yourself. This is what stops anyone, by
+    mistake or on purpose, from registering a hosted model API as a "node".
+    """
+    try:
+        addrs = {info[4][0].split("%")[0] for info in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    for a in addrs:
+        ip = ipaddress.ip_address(a)
+        if not (ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in TAILNET)):
+            return False
+    return bool(addrs)
 
 
 class Node:
@@ -249,6 +271,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("url")
                 if not re.match(r"^[A-Za-z0-9._-]{1,63}$", str(d["name"])):
                     raise ValueError("name")
+                host = urllib.parse.urlsplit(str(d["url"])).hostname or ""
+                if not c.cfg.get("allow_public_nodes") and not is_private_host(host):
+                    return self.error(400, "public_address",
+                                      "Nodes must be on a private network (LAN or Tailscale). "
+                                      "This farm does not forward to hosted services.")
                 node = c.upsert({f: d.get(f) for f in NODE_FIELDS if f != "joined"})
             except (ValueError, KeyError, TypeError):
                 return self.error(400, "bad_request", "Expected JSON with a name and an http:// url.")
